@@ -1,0 +1,46 @@
+# Python environments, bytecode, caches, and build output
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.whl
+*.tar.gz
+
+# Local configuration, credentials, and processing state
+config.yaml
+processed.json
+cli/config.yaml
+cli/config.local.yaml
+cli/processed.json
+**/.claude/settings.local.json
+*.log
+*.local.yaml
+*.secret.yaml
+.env
+.env.*
+!.env.example
+
+# User media and generated processing data
+data/
+media/
+*.ipa
+*.xcarchive/
+
+# Xcode/macOS user and build state
+**/xcuserdata/
+**/*.xcuserstate
+**/DerivedData/
+apps/ios/build/
+.DS_Store
+
+# Legacy/local icons with unverified provenance. The approved R09-B asset is
+# allowlisted explicitly; every other PNG in the legacy AppIcon set stays ignored.
+apps/ios/ClipperApp/Assets.xcassets/AppIcon.appiconset/*.png
+!apps/ios/ClipperApp/Assets.xcassets/AppIcon.appiconset/ClipStack-1024.png

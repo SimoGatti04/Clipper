@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title>Concept A — Clip Stack</title>
+  <defs>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2879F5"/>
+      <stop offset="1" stop-color="#123EB5"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#blue)"/>
+  <g transform="rotate(-11 490 520)">
+    <rect x="224" y="274" width="492" height="548" rx="86" fill="#082967"/>
+  </g>
+  <g transform="rotate(10 540 498)">
+    <rect x="306" y="226" width="492" height="548" rx="86" fill="#67E4EF"/>
+  </g>
+  <rect x="256" y="205" width="512" height="614" rx="92" fill="#F8FBFF"/>
+  <path d="M438 378 L438 646 L660 512 Z" fill="#1756D4"/>
+  <rect x="368" y="706" width="104" height="24" rx="12" fill="#9CC9FF"/>
+  <rect x="494" y="706" width="160" height="24" rx="12" fill="#9CC9FF"/>
+</svg>

@@ -1,0 +1,37 @@
+# Synthetic example only. Copy to config.yaml and fill in local paths/credentials.
+# Can be placed in the repository root or cli/ directory.
+paths:
+  inbox: "./data/inbox"
+  library: "./data/library"
+  temp_frames: "./data/tmp-frames"
+  # Optional: custom path for deduplication log (defaults to processed.json in root or cli/)
+  # processed_log: "./processed.json"
+
+ollama:
+  base_url: "http://127.0.0.1:11434"
+  timeout: 120
+
+processing:
+  frame_interval_seconds: 10
+  frame_resize: 672
+  supported_extensions:
+    - ".mp4"
+    - ".mov"
+    - ".mkv"
+  unknown_game_folder: "Unknown"
+
+models:
+  vision: ""  # Optional; leave blank to disable local vision fallback.
+
+igdb:
+  client_id: ""
+  client_secret: ""
+
+fireshare:
+  url: "https://example.invalid"
+  username: ""
+  password: ""
+
+jellyfin:
+  url: "https://example.invalid"
+  api_key: ""
