@@ -2,7 +2,7 @@
 
 Clipper è un progetto personale per organizzare clip videoludiche: una CLI Python le analizza, ne deduce gioco e metadati e le carica su un server Fireshare; un'app iOS/iPadOS SwiftUI consente di consultare e gestire la libreria risultante.
 
-> **Stato:** candidate privata pre-release in preparazione; non è ancora pubblicata. La licenza MIT è applicata al codice originale e all'AppIcon originale A «Clip Stack», con `LICENSE` alla radice. Il progetto tecnico resta `Clipper`; commit e pubblicazione richiedono autorizzazioni separate.
+> **Stato:** sorgenti pubblicati su [GitHub — SimoGatti04/Clipper](https://github.com/SimoGatti04/Clipper), branch `main`. Il codice originale e l'AppIcon A «Clip Stack» sono distribuiti sotto licenza **MIT**; il nome tecnico resta `Clipper` e il nome visualizzato dell'app è **Clip Stack**. Questa è una pubblicazione **source-only**, non una distribuzione App Store né una validazione end-to-end su servizi reali.
 
 ## Struttura
 
@@ -150,4 +150,4 @@ La licenza riguarda i sorgenti, la documentazione originale, il master `ClipStac
 - Non committare `config.yaml`, `processed.json`, `.env`, media, credenziali, certificati o output di build.
 - Non eseguire upload o modifiche su servizi reali durante i test.
 - La scansione dei soli file staged non equivale alla scansione della cronologia Git.
-- Il primo commit e la futura pubblicazione richiedono un'autorizzazione separata; vedere [docs/operations/CLEAN-GENESIS.md](docs/operations/CLEAN-GENESIS.md).
+- Il primo commit Clean Genesis e la pubblicazione su GitHub sono stati completati. Per gli aggiornamenti successivi verificare diff, privacy e licenze senza riscrivere la cronologia; vedere [docs/operations/CLEAN-GENESIS.md](docs/operations/CLEAN-GENESIS.md).

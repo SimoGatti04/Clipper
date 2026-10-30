@@ -1,14 +1,14 @@
 # Clean Genesis e pubblicazione
 
-**Stato:** pianificato. R09-B/R09-C hanno completato in privato AppIcon «Clip Stack», nome visualizzato, `LICENSE` MIT, provenance, notice e metadata di packaging; non creano commit, remote o pubblicazione.
+**Stato:** **COMPLETATO (R10–R11, 2026-10-30)**. Il Clean Genesis e la pubblicazione source-only sono stati verificati; le sezioni R10/R11 documentano le attività **già eseguite**, non un nuovo invito a committare o pubblicare.
 
 ## Perché clean genesis
 
-Il progetto originale contiene un repository iOS annidato con una storia breve, modifiche non committate e metadati locali; la root Python/documentazione non è versionata. La decisione ADR-0003 preserva tutto in privato e crea una nuova storia pubblica, senza importare commit o metadati personali della lineage originale.
+La baseline storica aveva un repository iOS annidato con modifiche locali, mentre la root Python/documentazione non era versionata. ADR-0003 ha preservato tutto privatamente e avviato una **nuova storia pubblica**, senza importare i commit del repository iOS originale né i relativi artefatti privati.
 
 ## Preservazione privata
 
-Prima di qualsiasi gate futuro devono restare disponibili e verificati:
+Restano da preservare e non devono essere modificati durante i lavori successivi:
 
 - l'originale completo con working tree e repository iOS annidato;
 - lo snapshot R02 e i checkpoint delle remediation;
@@ -18,47 +18,47 @@ Prima di qualsiasi gate futuro devono restare disponibili e verificati:
 
 I checkpoint sono artefatti privati di recovery: non vanno modificati, rinominati o usati per esperimenti Git.
 
-## Stato candidate
+## Stato della storia pubblica
 
-La candidate privata è su `main` unborn, senza remote e senza commit. L'indice contiene esclusivamente la allowlist preparata dai task. Le modifiche non staged e i file ignorati non entrano in un export `git checkout-index`.
+La candidate era inizialmente `main` unborn con 69 file staged. **R10** ha creato un solo root commit locale `581a5a941bb4a88345d2f5b6818a47b3ce767de5` e collegato `origin` a `git@github.com:SimoGatti04/Clipper.git`; **R11** ha pubblicato il solo branch `main` con un push normale non forzato. Le modifiche successive sono commit ordinari: non modificare o riscrivere la genesis. La working tree locale va mantenuta allineata a `origin/main`.
 
-## Gate R10 — primo commit e history scan
+## R10 — primo commit locale e history scan (COMPLETATO)
 
-R10 può iniziare solo dopo:
+I gate richiesti all'epoca, ora chiusi, erano:
 
 - `LICENSE` MIT con titolare/anno confermati — **COMPLETO in R09-C**;
 - AppIcon approvata e integrata; master/provenienza R09-B e build con catalogo reale — **COMPLETO**;
 - build iOS pulita verificata — **PASS da staged**;
 - metadati di packaging e notice verificati — **COMPLETO in R09-C**;
-- identità autore/committer pubblica approvata, preferibilmente indirizzo GitHub noreply verificato — **APERTO**;
-- owner e nome del repository GitHub approvati — **APERTO**;
-- autorizzazione esplicita al primo commit e alla scansione della nuova storia — **APERTO**.
+- identità autore/committer approvata — **COMPLETO**. L'owner ha autorizzato l'uso della configurazione Git globale esistente con la propria email personale (pubblica nei metadati), senza override locale;
+- repository GitHub `SimoGatti04/Clipper` e remote SSH approvati — **COMPLETO**;
+- autorizzazione esplicita al primo commit e alla scansione della nuova storia — **COMPLETO / ESEGUITO**.
 
-Sequenza proposta:
+Sequenza storica applicata (non rieseguire):
 
 1. Verificare che originale, snapshot e checkpoint siano invariati.
-2. Esportare l'indice staged in una directory pulita e ripetere i test.
-3. Eseguire `git diff --cached --check` e la scansione Infisical sui soli file staged.
-4. Impostare l'identità Git solo nel repository candidato, con valori approvati; non usare configurazioni globali o email private.
-5. Creare **un solo commit radice** con la candidate verificata. Non importare storia o commit del repository iOS originale.
-6. Scansionare la nuova storia (`infisical scan --log-opts=--all` o equivalente verificato) e controllare autori, date e messaggi.
-7. Non aggiungere remote e non pubblicare: attendere un'autorizzazione separata.
+2. Usare l'export staged da 69 file già verificato da R09-C/R09-QA; senza modificare contenuto o asset.
+3. Verificare il diff staged; R09-C/R09-QA hanno scansionato i file staged, R10 ha effettuato anche lo scan della storia e dei metadati del nuovo commit.
+4. Usare la configurazione Git globale esistente con nome e email personale **esplicitamente approvati dal proprietario** per author e committer; nessuna configurazione utente locale dedicata.
+5. Creare un solo root commit dai 69 file verificati, SHA `581a5a941bb4a88345d2f5b6818a47b3ce767de5`, senza importare storia iOS originale — **COMPLETO**.
+6. Scansionare storia e metadata Git tramite Infisical, con zero finding — **COMPLETO R10**.
+7. Collegare `origin` con URL SSH approvato in R10; attendere autorizzazione separata prima del push R11 — **ENTRAMBI I GATE COMPLETATI**.
 
-## Gate R11 — pubblicazione GitHub
+## R11 — pubblicazione GitHub (COMPLETATA)
 
-La pubblicazione richiede:
+La pubblicazione è avvenuta con autorizzazione esplicita e i seguenti controlli:
 
-- repository target creato o selezionato dal proprietario;
+- repository target `SimoGatti04/Clipper` creata dal proprietario e verificata pubblica;
 - visibilità pubblica approvata;
-- remote configurato senza credenziali nel repository;
-- controllo finale del commit e della history;
-- autorizzazione esplicita al push.
+- `origin` configurato con URL SSH, senza password/token nel repository;
+- commit root e history scan PASS, 69 file pubblicabili, assenza di PNG legacy;
+- autorizzazione separata al push R11, seguita da un unico `git push -u origin main` normale e verifica della ref remota sullo SHA del root commit — **COMPLETO**.
 
 Non usare force-push, riscritture o modifiche di visibilità per correggere problemi emersi dopo il push. In caso di errore, fermarsi e ripristinare/valutare in privato.
 
 ## Rollback e recovery
 
-Prima del commit, la candidate può essere ricostruita dai checkpoint privati. Dopo un commit locale, non riscrivere la storia originale: conservare il commit, correggere con un commit successivo o ripristinare la candidate privata con un'operazione autorizzata. Qualsiasi recovery deve essere verificato con hash e clean-room.
+I checkpoint privati consentono il recupero della baseline storica. Non riscrivere il root commit pubblico: per correzioni usare commit successivi e revisionati, con push non forzati. Qualsiasi recovery deve essere verificato con hash e autorizzazioni appropriate.
 
 ## Limiti
 
