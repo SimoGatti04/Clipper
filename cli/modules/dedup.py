@@ -16,6 +16,7 @@ import logging
 import os
 import stat
 import tempfile
+from contextlib import contextmanager
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -180,6 +181,33 @@ def _load_log(log_path: Path) -> dict:
     return data
 
 
+@contextmanager
+def _processed_lock(path: Path):
+    """Serialize processed.json updates across Clipper processes."""
+    lock_path = path.with_name(path.name + ".lock")
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+            lock_file.seek(0)
+            if lock_file.read(1) == b"":
+                lock_file.write(b"0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_write_bytes(target: Path, content: bytes) -> None:
     """Sostituisce atomicamente un file con contenuto byte, preservando il mode esistente.
 
@@ -221,10 +249,21 @@ def _atomic_write_bytes(target: Path, content: bytes) -> None:
 
 
 def _save_log(log_path: Path, data: dict) -> None:
-    """Salva il registro duplicati in modo atomico."""
-    _validate_log_data(data, log_path)
-    content = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
-    _atomic_write_bytes(log_path, content)
+    """Merge and atomically save the log under a cross-process lock."""
+    with _processed_lock(log_path):
+        latest = _load_log(log_path)
+        latest.update(data)
+        _validate_log_data(latest, log_path)
+        content = json.dumps(latest, indent=2, ensure_ascii=False).encode("utf-8")
+        _atomic_write_bytes(log_path, content)
+
+
+def _delete_log_entry(log_path: Path, key: str) -> None:
+    with _processed_lock(log_path):
+        latest = _load_log(log_path)
+        latest.pop(key, None)
+        _validate_log_data(latest, log_path)
+        _atomic_write_bytes(log_path, json.dumps(latest, indent=2, ensure_ascii=False).encode("utf-8"))
 
 
 def _entry_key(video_path: Path, size: int | None = None) -> str:
@@ -257,8 +296,7 @@ def _check_local_log(video_path: Path, project_root: Path, config: dict | None =
         if not dest_path.exists():
             # Percorso assoluto locale non più presente: rimuovi e riprocessa
             logger.info("Destinazione non trovata, rimuovo dal log: %s", destination)
-            del log[key]
-            _save_log(log_path, log)
+            _delete_log_entry(log_path, key)
             return None
         return destination
 
@@ -423,13 +461,27 @@ class DedupChecker:
                 key = _entry_key(video_path)
                 entry = log.get(key, {})
                 video_id = entry.get("fireshare_video_id")
-                # Solo stale se il video_id è noto ma non è più su Fireshare (cancellato).
-                # Se video_id è None (xxhash non disponibile all'upload), ci fidiamo del log.
-                if video_id and video_id not in self._fireshare_video_ids:
-                    logger.info("Video rimosso da Fireshare, rimuovo dal log: %s", video_path.name)
-                    del log[key]
-                    _save_log(log_p, log)
-                    return False, ""
+
+                # Protezione P0 / Fireshare 1.9.0:
+                # 1. NON cancellare mai se l'elenco remoto non è autoritativo (es. rete giù, 401, 500, timeout).
+                # 2. NON cancellare mai ID legacy a 16 hex: non confrontabili con gli ID a 32 hex di Fireshare 1.9.0.
+                # 3. Solo se l'ID è un digest a 32 hex di Fireshare 1.9.0, la chiamata remota ha avuto successo pieno
+                #    ed è garantita completa e il video_id non è presente nel catalogo remoto, è autoritativo 'not found'.
+                is_authoritative = getattr(self._fireshare, "last_list_success", False)
+                is_v190_id = bool(
+                    isinstance(video_id, str)
+                    and len(video_id) == 32
+                    and all(char in "0123456789abcdefABCDEF" for char in video_id)
+                )
+
+                # /api/videos ha forma verificabile, ma non è stata dimostrata
+                # la completezza/paginazione del catalogo: l'assenza in uno
+                # snapshot non autorizza a cancellare una registrazione locale.
+                if video_id and is_authoritative and is_v190_id and (video_id not in self._fireshare_video_ids):
+                    logger.warning(
+                        "ID assente dallo snapshot Fireshare (completezza non verificata); "
+                        "mantengo il registro locale: %s", video_path.name,
+                    )
             return True, f"log locale → {dest}"
 
         # Layer 2: NFO nella libreria
@@ -464,6 +516,10 @@ class DedupChecker:
         Passa size pre-catturata se il file è già stato spostato."""
         mark_as_processed(video_path, destination, self._project_root, size=size, fireshare_video_id=fireshare_video_id, config=self._config, explicit_log_path=self._explicit_log_path)
         self._library_known.add(video_path.name)
+        if destination.parts and destination.parts[0] == "fireshare":
+            if fireshare_video_id:
+                self._fireshare_video_ids.add(fireshare_video_id)
+            self._fireshare_path_stems.add(_normalize_stem(destination.stem))
 
 
 def list_processed(project_root: Path, config: dict | None = None, explicit_log_path: Path | None = None) -> list[dict]:

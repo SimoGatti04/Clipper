@@ -44,3 +44,6 @@ apps/ios/build/
 # allowlisted explicitly; every other PNG in the legacy AppIcon set stays ignored.
 apps/ios/ClipperApp/Assets.xcassets/AppIcon.appiconset/*.png
 !apps/ios/ClipperApp/Assets.xcassets/AppIcon.appiconset/ClipStack-1024.png
+
+# Owner-only local project notes
+.private/

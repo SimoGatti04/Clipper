@@ -215,6 +215,7 @@ def process_clip(
 
     log.info("▶ Processo: %s", video_path.name)
     temp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_mp4 = None
 
     try:
         # FASE 1: Metadati nativi
@@ -298,14 +299,37 @@ def process_clip(
             remux_to_mp4(video_path, tmp_mp4)
             upload_path = tmp_mp4
 
-        ok, video_id = fireshare.upload(
+        upload_outcome = fireshare.upload(
             upload_path, upload_name,
             title=title,
             recorded_at=date,
             game_name=game_name if game_name != unknown_folder else None,
         )
-        if not ok:
-            return {"status": "error", "error": "Upload Fireshare fallito"}
+
+        # Gestione esiti tipizzati (UploadOutcome) o tupla compatibile
+        is_ok = getattr(upload_outcome, "ok", None)
+        if is_ok is None and isinstance(upload_outcome, (tuple, list)):
+            is_ok = bool(upload_outcome[0])
+            video_id = upload_outcome[1] if len(upload_outcome) > 1 else None
+            outcome_status = "ok" if is_ok else "error"
+            outcome_error = None if is_ok else "Upload Fireshare fallito"
+        else:
+            is_ok = upload_outcome.ok
+            video_id = upload_outcome.video_id
+            outcome_status = upload_outcome.status
+            outcome_error = upload_outcome.error
+
+        if not is_ok:
+            if outcome_status == "partial":
+                log.warning("  ⚠ Stato parziale Fireshare per %s: %s (video_id: %s)", upload_name, outcome_error, video_id)
+                return {
+                    "status": "partial",
+                    "title": title,
+                    "video_id": video_id,
+                    "destination": f"fireshare/{upload_name}",
+                    "error": outcome_error or "Upload accettato ma non completamente finalizzato su Fireshare",
+                }
+            return {"status": "error", "error": outcome_error or "Upload Fireshare fallito"}
 
         try:
             dedup.mark_processed(
@@ -333,7 +357,14 @@ def process_clip(
         return {"status": "error", "error": str(e)}
 
     finally:
-        cleanup_temp_frames(temp_dir)
+        try:
+            cleanup_temp_frames(temp_dir)
+        finally:
+            if tmp_mp4 is not None:
+                try:
+                    tmp_mp4.unlink(missing_ok=True)
+                except OSError as e:
+                    log.warning("Impossibile rimuovere temporaneo remux %s: %s", tmp_mp4.name, e)
 
 
 def sync_library(library_path: Path, config: dict) -> int:
@@ -860,7 +891,9 @@ def main() -> int:
         log.info("Nessun file nel range di date specificato.")
         return 0
 
-    fireshare = fireshare_from_config(config) if not args.dry_run else None
+    log_p = _log_path(project_root, config=config, explicit_path=args.processed_log)
+    journal_path = log_p.with_name(log_p.name + ".uploads.json")
+    fireshare = fireshare_from_config(config, upload_journal_path=journal_path) if not args.dry_run else None
     if fireshare:
         log.info("Fireshare: connesso a %s", config["fireshare"]["url"])
     elif not args.dry_run:
@@ -872,7 +905,6 @@ def main() -> int:
 
     # Verifica integrità registro locale prima di procedere
     if not args.dry_run:
-        log_p = _log_path(project_root, config=config, explicit_path=args.processed_log)
         try:
             _load_log(log_p)
         except ProcessedLogError as e:
@@ -907,7 +939,7 @@ def main() -> int:
     log.info("RIEPILOGO:")
     log.info("  ✓ Completate: %d", results.get("ok", 0))
     if results.get("partial", 0) > 0:
-        log.info("  ⚠ Parziali:   %d (upload ok, log fallito)", results.get("partial", 0))
+        log.info("  ⚠ Parziali:   %d (stato remoto non finalizzato o da verificare)", results.get("partial", 0))
     log.info("  ⏭ Skippate:   %d", results.get("skipped", 0))
     log.info("  ✗ Errori:     %d", results.get("error", 0))
     if args.dry_run:
