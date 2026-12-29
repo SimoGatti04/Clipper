@@ -1,6 +1,6 @@
 # Clipper — Piano di ricerca approfondita e matrice build-vs-reuse
 
-- **Stato:** PLANNED; ricerca approfondita **NON ANCORA ESEGUITA**
+- **Stato:** ricerca reuse-first in corso. **F1** ha una prima ricognizione documentale approfondita (2026-11-09), senza PoC o selezione; F2 e le altre aree non sono state ancora analizzate in modo equivalente. Vedi [dossier F1](F1-ACQUISITION-DEEP-DIVE.md).
 - **Avvio del piano:** 2026-10-28
 - **Decisione sovraordinata:** [ADR-0001 — Reuse-first](../decisions/ADR-0001-reuse-first.md)
 - **Ambito:** CLI Python, app iOS, Fireshare live, progetti ufficiali collegati, software OSS gratuito esterno
@@ -48,7 +48,7 @@ Questa baseline è un **gate di conoscenza**, non autorizza un upgrade Fireshare
 
 ## 3. Matrice funzionale di ricerca
 
-Le voci sotto hanno tutte stato di analisi **NOT STARTED**: individuano un riferimento iniziale e le **due verifiche distinte (tecnica + scelta di prodotto)**. Ordinamento P0 = necessario per sicurezza/correttezza dell'integrazione, P1 = flussi principali, P2 = opportunità da confermare.
+Le voci sotto rappresentano la **baseline iniziale al 2026-10-28** (allora tutte NOT STARTED) e definiscono due verifiche distinte: tecnica e scelta di prodotto. **Aggiornamento F1 2026-11-09:** R-01, R-02, R-03, R-04 e R-16 sono in **DISCOVERY / SOURCE VERIFIED** per i contratti e le alternative citati nel [dossier F1](F1-ACQUISITION-DEEP-DIVE.md), ma nessun componente è scelto o testato su SSD/NAS; la prova P0 session-based è separata. Resta **OPEN** la valutazione di prodotto; le altre voci sotto non cambiano stato per implicazione. Ordinamento P0 = sicurezza/correttezza, P1 = flussi principali, P2 = opportunità da confermare.
 
 ### A. Acquisizione, preparazione e sincronizzazione
 

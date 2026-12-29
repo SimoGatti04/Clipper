@@ -10,7 +10,7 @@
 
 Clipper combina ingestione e classificazione di clip videoludiche, integrazione con Fireshare e un client iOS. Parte delle funzionalità risulta già implementata da Fireshare, da progetti ufficiali collegati o da software pubblico esistente. Riscriverle autonomamente creerebbe duplicazione, difetti, manutenzione e incompatibilità evitabili.
 
-Le convenzioni del workspace in `development-environment/docs/engineering/technology.md`, `principles.md`, `feasibility.md` e `agent-protocol.md` già richiedono di cercare opportunità di riuso prima di costruire capacità non banali. Questa decisione esplicita e rafforza tale orientamento per Clipper.
+Le convenzioni ingegneristiche già adottate dal progetto richiedono di cercare opportunità di riuso prima di costruire capacità non banali. Questa decisione esplicita e rafforza tale orientamento per Clipper.
 
 ## Decisione
 

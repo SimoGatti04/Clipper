@@ -1,10 +1,10 @@
 # Clipper — Architettura
 
-**Stato:** CURRENT verificato staticamente e tramite test sintetici; nessuna verifica live dei servizi.
+**Stato:** baseline CURRENT verificata staticamente e con test sintetici; P0 Fireshare v1.9.0 ha superato uno smoke **live sintetico** limitato a upload, indicizzazione, metadati, dedup e cleanup (vedi [STATUS](STATUS.md)). Il flusso R1/F1 è **in implementazione incrementale**: inventario locale, coordinatore local-only e verifica d’identità di volume sono coperti da test sintetici; non è una validazione live né un flusso operativo di upload.
 
 ## Obiettivo
 
-Clipper organizza clip videoludiche e le rende consultabili tramite Fireshare. Il progetto è una monorepo con due eseguibili indipendenti:
+Clipper organizza clip videoludiche e le rende consultabili tramite Fireshare. La baseline pubblica contiene due applicazioni; l’architettura target R1 approvata per stage 0 è distinta dall’implementazione incrementale F1 già avviata (vedi [ADR-0005](decisions/ADR-0005-r1-core-and-workflow.md) e [STATUS](STATUS.md)); R1 non è completo né validato live. La monorepo contiene:
 
 - CLI Python per ingestione, classificazione, metadati, deduplicazione e upload;
 - app iOS/iPadOS SwiftUI per autenticazione, consultazione, filtri, assegnazione dei giochi e player.
@@ -73,4 +73,4 @@ Fireshare, Firesync, IGDB/Twitch, SteamGridDB, Jellyfin e Ollama restano sistemi
 
 ## Direzione pianificata
 
-La priorità è pubblicare una candidate riproducibile e sicura, non aggiungere funzionalità. Le decisioni di prodotto restano nella matrice R-01…R-18 e richiedono valutazione esplicita del proprietario.
+La pubblicazione source-only M4 è conclusa. Il target [R1 pipeline-first](ROADMAP.md) ha perimetro in [ADR-0004](decisions/ADR-0004-pipeline-first-release.md) e architettura stage-0 approvata in [ADR-0005](decisions/ADR-0005-r1-core-and-workflow.md): Core Python one-shot + CLI in-process, SQLite locale; F1 acquisizione da SSD precede F2 organizzazione. Il target è in implementazione incrementale: i slice F1 locali già descritti nello STATUS sono verificati offline, ma upload operativo e validazione dell’istanza restano bloccati/non verificati. iOS è post-R1. I dossier [F1](research/F1-ACQUISITION-DEEP-DIVE.md) conservano evidenze e alternative valutate, subordinate alle decisioni ADR.

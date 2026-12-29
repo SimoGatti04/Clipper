@@ -1,31 +1,17 @@
 # Stato della licenza
 
-## Applicazione
+**Stato:** applicata e pubblicata con la release source-only R11; decisione in [ADR-0003](../decisions/ADR-0003-public-release-choices.md).
 
-La licenza **MIT** è applicata al codice originale Clipper e all'AppIcon originale A «Clip Stack», inclusi il master SVG e il raster PNG derivato. Il testo è in [`LICENSE`](../../LICENSE), con intestazione:
+## Ambito
 
-`Copyright (c) 2026 Simone Gatti`
+La licenza **MIT** è applicata al codice originale Clipper e all'AppIcon originale A «Clip Stack», inclusi il master SVG e il raster derivato. Il testo è in [`LICENSE`](../../LICENSE), con intestazione `Copyright (c) 2026 Simone Gatti`. Il rapporto R09-C registra la scelta del titolare e la verifica della provenienza disponibile; quella revisione riferì che non erano emersi contributori o copyright di terzi da attribuire separatamente nella storia esaminata. È un risultato limitato ai materiali revisionati, non una dichiarazione sui componenti di terzi. La licenza non estende diritti su contenuti o marchi di terzi.
 
-La decisione è registrata in [ADR-0003](../decisions/ADR-0003-public-release-choices.md). La verifica dei sorgenti e della storia iOS disponibile non ha rilevato contributori o copyright di terzi da attribuire separatamente.
+La MIT non concede diritti su dipendenze o software esterni, servizi, marchi, modelli, dati personali o configurazioni locali. Gli asset AppIcon legacy non approvati sono esclusi. Dipendenze e licenze terze sono trattate in `THIRD_PARTY_NOTICES.md`.
 
-## Ambito e esclusioni
+## Packaging e coerenza
 
-La MIT non copre:
+`pyproject.toml` dichiara MIT; il packaging include `LICENSE` e `THIRD_PARTY_NOTICES.md`. I rapporti R09-C/R09-QA documentano la verifica di coerenza fra metadata, README e notices prima della pubblicazione. R10/R11 registrano la scansione e la verifica della storia pubblicata; vedi [CLEAN-GENESIS](CLEAN-GENESIS.md).
 
-- i 46 PNG AppIcon legacy, esclusi dalla repository e non distribuiti;
-- dipendenze Python e transitive;
-- FFmpeg, MediaInfo, Xcode/SDK Apple, Fireshare, Firesync, Jellyfin, IGDB, SteamGridDB, Ollama, modelli, marchi o servizi esterni;
-- configurazioni locali, registri, media o dati privati.
+## Registro dei gate storici
 
-## Metadata di packaging
-
-`pyproject.toml` dichiara `license = "MIT"` e include `LICENSE` e `THIRD_PARTY_NOTICES.md` tra i file di licenza. README, provenance e notices descrivono lo stesso ambito.
-
-## Prima della pubblicazione
-
-Restano da chiudere solo i gate Git e di rilascio, non la licenza:
-
-1. approvare identità autore/committer e indirizzo pubblico;
-2. definire repository target e remote;
-3. autorizzare separatamente il primo commit e la scansione della nuova storia;
-4. autorizzare separatamente il push e la pubblicazione.
+Prima della pubblicazione restavano da approvare identità Git pubblica, repository/remote, commit iniziale, scansione della nuova history, push e verifica remota. L'owner li autorizzò separatamente; R10/R11 risultano completati. Questo riepilogo documenta gli esiti passati e non costituisce autorizzazione a nuovi commit, push o release. Lo stato del codice e i limiti delle verifiche correnti sono in [STATUS](../STATUS.md).

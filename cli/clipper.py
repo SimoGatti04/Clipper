@@ -16,11 +16,15 @@ Ignorare percorsi: crea .clipperignore nella root dell'inbox (formato gitignore)
 
 import argparse
 import fnmatch
+import getpass
+import json
 import logging
 import re
 import shutil
 import sys
 import time
+import warnings
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -41,6 +45,41 @@ if __package__:
     )
     from .modules.jellyfin_client import refresh_library, refresh_series, refresh_series_episodes, cleanup_empty_seasons, trigger_and_wait_scan
     from .modules.fireshare_client import from_config as fireshare_from_config
+    from .core.coordinator import run_local_only
+    from .core.inventory import (
+        ImportPolicy, read_local_deduplicated_plan_summary, read_local_duplicate_summary,
+        read_local_plan, read_source_status, scan_source,
+    )
+    from .core.volume_identity import resolve_volume_identity
+    from .core.fireshare_probe import (
+        FireshareProbeError, probe_known_remote_video, probe_one_verified_video,
+        probe_one_unique_verified_video, validate_probe_arguments, validate_remote_watch_link,
+    )
+    from .core.fireshare_observations import (
+        ExistenceObservationError, read_existence_observation_summary,
+        read_reconcile_audit, read_reconcile_progress, record_existence_observation,
+        validate_existence_observation_target,
+    )
+    from .core.fireshare_correlation import (
+        CorrelationError, FireshareAdminCatalogClient,
+        correlate_absent_metadata, enrich_correlated_metadata,
+        read_absent_correlation_snapshot, summarize_remote_metadata_quality,
+        validate_catalog_timeout,
+    )
+    from .core.fireshare_local_metadata import (
+        LocalMetadataReadError, read_verified_local_video_metadata,
+        review_allowlist_for_correlation,
+    )
+    from .core.inventory_backup import MigrationWorkflowError, run_v7_migration_workflow
+    from .core.fireshare_batch import (
+        DEFAULT_BATCH_INTERVAL_SECONDS, DEFAULT_SESSION_INTERVAL_SECONDS,
+        DEFAULT_SESSION_ITEMS, DEFAULT_SESSION_RUNTIME_SECONDS,
+        ReconcileBatchError, read_reconcile_batch_preflight,
+        read_reconcile_session_preflight, reconcile_batch_lock,
+        run_reconcile_batch, run_reconcile_session,
+        validate_reconcile_batch_options, validate_reconcile_session_options,
+    )
+    import requests
 else:
     from modules.metadata_extractor import extract_metadata
     from modules.frame_extractor import extract_frames, extract_thumbnail, check_ffmpeg, cleanup_frames, remux_to_mp4
@@ -55,6 +94,41 @@ else:
     )
     from modules.jellyfin_client import refresh_library, refresh_series, refresh_series_episodes, cleanup_empty_seasons, trigger_and_wait_scan
     from modules.fireshare_client import from_config as fireshare_from_config
+    from core.coordinator import run_local_only
+    from core.inventory import (
+        ImportPolicy, read_local_deduplicated_plan_summary, read_local_duplicate_summary,
+        read_local_plan, read_source_status, scan_source,
+    )
+    from core.volume_identity import resolve_volume_identity
+    from core.fireshare_probe import (
+        FireshareProbeError, probe_known_remote_video, probe_one_verified_video,
+        probe_one_unique_verified_video, validate_probe_arguments, validate_remote_watch_link,
+    )
+    from core.fireshare_observations import (
+        ExistenceObservationError, read_existence_observation_summary,
+        read_reconcile_audit, read_reconcile_progress, record_existence_observation,
+        validate_existence_observation_target,
+    )
+    from core.fireshare_correlation import (
+        CorrelationError, FireshareAdminCatalogClient,
+        correlate_absent_metadata, enrich_correlated_metadata,
+        read_absent_correlation_snapshot, summarize_remote_metadata_quality,
+        validate_catalog_timeout,
+    )
+    from core.fireshare_local_metadata import (
+        LocalMetadataReadError, read_verified_local_video_metadata,
+        review_allowlist_for_correlation,
+    )
+    from core.inventory_backup import MigrationWorkflowError, run_v7_migration_workflow
+    from core.fireshare_batch import (
+        DEFAULT_BATCH_INTERVAL_SECONDS, DEFAULT_SESSION_INTERVAL_SECONDS,
+        DEFAULT_SESSION_ITEMS, DEFAULT_SESSION_RUNTIME_SECONDS,
+        ReconcileBatchError, read_reconcile_batch_preflight,
+        read_reconcile_session_preflight, reconcile_batch_lock,
+        run_reconcile_batch, run_reconcile_session,
+        validate_reconcile_batch_options, validate_reconcile_session_options,
+    )
+    import requests
 
 
 def setup_logging(verbose: bool) -> None:
@@ -623,8 +697,1318 @@ def _fix_nfo_consistency(library_path: Path, log) -> int:
     return fixed
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Clipper — Game Clip Organizer")
+def _positive_limit(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+_G2B_BATCH_MAX_ITEMS = 5
+_G2B_BATCH_DEFAULT_ITEMS = 3
+_G2B_BATCH_MAX_RUNTIME_SECONDS = 180.0
+
+
+class _LocalProbeBatchFailure(Exception):
+    def __init__(self, code: str, attempted: int, succeeded: int, failed_index: int | None) -> None:
+        self.code = code
+        self.attempted = attempted
+        self.succeeded = succeeded
+        self.failed_index = failed_index
+        super().__init__(code)
+
+
+def _resolve_g2b_local_probe_request(args):
+    """Validate local-probe flags before DB, network, credentials or media.
+
+    Returns ``(mode, start_index, item_count, error_code)``. ``mode`` is
+    ``one``, ``batch`` or ``None`` when no local probe was requested.
+    """
+    one_requested = args.probe_local_one_index is not None
+    batch_requested = args.probe_local_start_index is not None
+    max_items = args.probe_local_max_items
+    if one_requested and batch_requested:
+        return None, 0, 0, "local_probe_modes_conflict"
+    if one_requested and max_items is not None:
+        return None, 0, 0, "local_probe_one_index_max_items_conflict"
+    if max_items is not None and not batch_requested:
+        return None, 0, 0, "local_probe_max_items_requires_start_index"
+    if not one_requested and not batch_requested:
+        if args.allow_local_media_read:
+            return None, 0, 0, "local_probe_flags_incomplete"
+        return None, 0, 0, None
+    if not args.allow_local_media_read:
+        return None, 0, 0, "local_probe_flags_incomplete"
+    if not (args.live_read_only and args.execute):
+        return None, 0, 0, "local_probe_requires_live_read_only_execute"
+    if one_requested:
+        if args.probe_local_one_index < 0:
+            return None, 0, 0, "invalid_probe_local_one_index"
+        return "one", args.probe_local_one_index, 1, None
+    if args.probe_local_start_index < 0:
+        return None, 0, 0, "invalid_probe_local_start_index"
+    item_count = _G2B_BATCH_DEFAULT_ITEMS if max_items is None else max_items
+    if type(item_count) is not int or not 1 <= item_count <= _G2B_BATCH_MAX_ITEMS:
+        return None, 0, 0, "invalid_probe_local_max_items"
+    return "batch", args.probe_local_start_index, item_count, None
+
+
+def _g2b_local_probe_candidates(report):
+    """Return the G2-A review allowlist and deterministic one-per-SHA items."""
+    allowlist = review_allowlist_for_correlation(report)
+    eligible_by_sha = {}
+    for item in report.items:
+        if item.outcome in {"possible_metadata_match", "ambiguous"}:
+            eligible_by_sha.setdefault(item.local.content_sha256, item)
+    eligible = sorted(eligible_by_sha.values(), key=lambda item: item.local.content_sha256)
+    return allowlist, eligible
+
+
+def _g2b_read_local_metadata(
+    selected, *, database_path: Path, allowlist, timeout_seconds: float,
+):
+    if not selected.local.volume_id:
+        raise LocalMetadataReadError("local_probe_volume_identity_missing")
+    return read_verified_local_video_metadata(
+        volume_id=selected.local.volume_id,
+        relative_path=selected.local.relative_path,
+        database_path=database_path,
+        identity_resolver=resolve_volume_identity,
+        content_sha256=selected.local.content_sha256,
+        allowed_content_sha256=allowlist,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _run_g2b_local_probe_batch(
+    *, report, remote, eligible, allowlist, start_index: int, item_count: int,
+    database_path: Path, timeout_seconds: float, deadline: float,
+):
+    """Read one reviewed item at a time, stopping on the first failure/timeout."""
+    metadata = []
+    selected_items = []
+    attempted = 0
+    for offset in range(item_count):
+        index = start_index + offset
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _LocalProbeBatchFailure(
+                "local_probe_runtime_exceeded", attempted, len(metadata), index,
+            )
+        selected = eligible[index]
+        attempted += 1
+        try:
+            metadata.append(_g2b_read_local_metadata(
+                selected,
+                database_path=database_path,
+                allowlist=allowlist,
+                timeout_seconds=min(timeout_seconds, remaining),
+            ))
+        except (LocalMetadataReadError, CorrelationError) as error:
+            raise _LocalProbeBatchFailure(
+                error.code, attempted, len(metadata), index,
+            ) from None
+        except Exception:
+            raise _LocalProbeBatchFailure(
+                "local_probe_failed", attempted, len(metadata), index,
+            ) from None
+        selected_items.append(selected)
+    if time.monotonic() > deadline:
+        raise _LocalProbeBatchFailure(
+            "local_probe_runtime_exceeded", attempted, len(metadata), None,
+        )
+    try:
+        enrichment = enrich_correlated_metadata(report, remote, metadata)
+    except CorrelationError as error:
+        raise _LocalProbeBatchFailure(
+            error.code, attempted, len(metadata), None,
+        ) from None
+    except Exception:
+        raise _LocalProbeBatchFailure(
+            "local_probe_comparison_failed", attempted, len(metadata), None,
+        ) from None
+    return enrichment, selected_items, attempted, len(metadata)
+
+
+def _r1_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="clipper r1",
+        description="Comandi R1 locali; remote-probe e’ un controllo GET-only esplicito, non carica media.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    configure = commands.add_parser("config", help="registra/aggiorna una sorgente e ne scansiona l'inventario")
+    configure.add_argument("--root", type=Path, required=True, help="root attualmente montata della sorgente")
+    configure.add_argument("--volume-id", required=True, help="ID stabile del volume, fornito esplicitamente")
+    configure.add_argument("--policy", choices=[policy.value for policy in ImportPolicy], required=True,
+                           help="baseline (non importare l'esistente) oppure historic (marcalo pending import)")
+    configure.add_argument("--database", type=Path, default=None, help="database SQLite (default: Application Support)")
+    status = commands.add_parser("status", help="mostra stato SQLite senza accedere alle sorgenti")
+    status.add_argument("--volume-id", default=None, help="limita a una sorgente")
+    status.add_argument("--database", type=Path, default=None, help="database SQLite (default: Application Support)")
+    duplicates = commands.add_parser("duplicates", help="conteggi deduplica locale esatta; solo SQLite read-only")
+    duplicates.add_argument("--database", type=Path, default=None,
+                            help="database SQLite esistente (default: Application Support)")
+    reconcile_status = commands.add_parser(
+        "reconcile-status", help="conteggi osservazioni esistenza Fireshare; solo SQLite read-only",
+    )
+    reconcile_status.add_argument("--database", type=Path, default=None,
+                                  help="database SQLite v6/v7 esistente (default: Application Support)")
+    reconcile_progress = commands.add_parser(
+        "reconcile-progress", help="progress locale per gruppi video, senza rete o accesso ai media",
+    )
+    reconcile_progress.add_argument("--database", type=Path, required=True,
+                                    help="database SQLite v7 esistente")
+    reconcile_progress.add_argument("--endpoint", required=True,
+                                    help="origine HTTPS Fireshare usata per filtrare il journal")
+    reconcile_audit = commands.add_parser(
+        "reconcile-audit",
+        help="audit aggregato per estensione locale video; solo SQLite v7 read-only",
+    )
+    reconcile_audit.add_argument("--database", type=Path, required=True,
+                                 help="database SQLite v7 esistente")
+    reconcile_audit.add_argument("--endpoint", required=True,
+                                 help="origine HTTPS Fireshare usata per filtrare il journal")
+    reconcile_correlate = commands.add_parser(
+        "reconcile-correlate",
+        help="correlazione metadata G2-A per i gruppi assenti; dry-run SQLite-only",
+    )
+    reconcile_correlate.add_argument("--database", type=Path, required=True,
+                                     help="database SQLite v7 esistente")
+    reconcile_correlate.add_argument("--endpoint", required=True,
+                                     help="origine HTTPS Fireshare, senza path")
+    reconcile_correlate.add_argument("--timeout-seconds", type=float, default=10.0,
+                                      help="timeout HTTP, massimo 10 secondi")
+    reconcile_correlate.add_argument("--live-read-only", action="store_true",
+                                      help="abilita POST /api/login solo per autenticazione, "
+                                           "GET /api/loggedin e una GET /api/videos; nessun upload")
+    reconcile_correlate.add_argument("--execute", action="store_true",
+                                      help="esegue la correlazione live; richiede --live-read-only")
+    reconcile_correlate.add_argument(
+        "--probe-local-one-index", type=int, default=None, metavar="N",
+        help="dopo il ranking G2-A legge i metadati di una sola occorrenza locale "
+             "possible/ambiguous all'indice N (0-based); richiede entrambi i gate live",
+    )
+    reconcile_correlate.add_argument(
+        "--probe-local-start-index", type=int, default=None, metavar="N",
+        help="batch locale bounded: indice iniziale 0-based nell'allowlist ordinata; "
+             "richiede --allow-local-media-read --live-read-only --execute",
+    )
+    reconcile_correlate.add_argument(
+        "--probe-local-max-items", type=int, default=None, metavar="K",
+        help="batch locale: massimo 5 item consecutivi, default 3 se "
+             "--probe-local-start-index e' presente",
+    )
+    reconcile_correlate.add_argument(
+        "--allow-local-media-read", action="store_true",
+        help="consenso esplicito alla lettura locale; valido solo con una modalita' "
+             "probe, --live-read-only e --execute",
+    )
+    reconcile_batch = commands.add_parser(
+        "reconcile-batch",
+        help="batch sequenziale opzionale GET-only con journal v7; dry-run senza --execute",
+    )
+    reconcile_batch.add_argument("--database", type=Path, required=True,
+                                 help="database SQLite v7 esistente")
+    reconcile_batch.add_argument("--endpoint", required=True,
+                                 help="origine HTTPS Fireshare, senza path")
+    reconcile_batch.add_argument("--max-items", type=int, choices=(1, 2, 3), default=1,
+                                 help="massimo gruppi distinti in questa invocazione (1–3)")
+    reconcile_batch.add_argument(
+        "--min-interval-seconds", type=float, default=DEFAULT_BATCH_INTERVAL_SECONDS,
+        help="intervallo minimo tra inizi dei gruppi; non inferiore a 30 secondi",
+    )
+    reconcile_batch.add_argument("--timeout-seconds", type=float, default=10.0,
+                                 help="timeout per richiesta, massimo 10 secondi")
+    reconcile_batch.add_argument("--live-read-only", action="store_true",
+                                 help="abilita esplicitamente solo GET Fireshare")
+    reconcile_batch.add_argument("--record-observations", action="store_true",
+                                 help="scrive nel journal SQLite v7, un risultato per gruppo")
+    reconcile_batch.add_argument("--execute", action="store_true",
+                                 help="esegue il batch; richiede anche --live-read-only e --record-observations")
+    reconcile_session = commands.add_parser(
+        "reconcile-session",
+        help="sessione manuale GET-only limitata e riprendibile dal journal; dry-run predefinito",
+    )
+    reconcile_session.add_argument("--database", type=Path, required=True,
+                                   help="database SQLite v7 esistente")
+    reconcile_session.add_argument("--endpoint", required=True,
+                                   help="origine HTTPS Fireshare, senza path")
+    reconcile_session.add_argument("--max-items", type=int, default=DEFAULT_SESSION_ITEMS,
+                                    help="limite gruppi 1–100 (default: 10)")
+    reconcile_session.add_argument("--max-runtime-seconds", type=float,
+                                    default=DEFAULT_SESSION_RUNTIME_SECONDS,
+                                    help="budget monotono 1–1800s (default: 900)")
+    reconcile_session.add_argument("--min-interval-seconds", type=float,
+                                    default=DEFAULT_SESSION_INTERVAL_SECONDS,
+                                    help="intervallo tra inizi, minimo 5s (default: 10)")
+    reconcile_session.add_argument("--timeout-seconds", type=float, default=10.0,
+                                   help="timeout per richiesta, massimo 10 secondi")
+    reconcile_session.add_argument("--live-read-only", action="store_true",
+                                   help="abilita esplicitamente solo GET Fireshare")
+    reconcile_session.add_argument("--record-observations", action="store_true",
+                                   help="scrive gli esiti nel journal SQLite v7")
+    reconcile_session.add_argument("--execute", action="store_true",
+                                   help="esegue la sessione; richiede i tre gate espliciti")
+    migrate_v7 = commands.add_parser(
+        "migrate-v7", help="migrazione esplicita v6→v7 con backup SQLite verificato; dry-run predefinito",
+    )
+    migrate_v7.add_argument("--database", type=Path, required=True, help="database SQLite v6 esistente")
+    migrate_v7.add_argument("--backup-dir", type=Path, default=None,
+                            help="directory backup (default: backups accanto al database)")
+    migrate_v7.add_argument("--apply", action="store_true", help="crea e verifica backup, poi migra")
+    remote_probe = commands.add_parser("remote-probe", help="un solo candidato video; Fireshare GET-only esplicito")
+    remote_probe.add_argument("--live-read-only", action="store_true", required=True,
+                              help="abilita esplicitamente solo GET Fireshare (nessun upload/modifica)")
+    remote_probe.add_argument("--volume-id", required=True, help="sorgente già registrata")
+    remote_probe.add_argument("--database", type=Path, required=True, help="database R1 esistente")
+    remote_probe.add_argument("--endpoint", required=True, help="origine HTTPS Fireshare, senza path")
+    remote_probe.add_argument("--max-items", type=int, choices=(1,), required=True, help="fisso a un elemento")
+    remote_probe.add_argument("--max-local-bytes", type=int, choices=(16 * 1024 * 1024,),
+                              required=True, help="fisso a 16 MiB per ID candidato")
+    remote_probe.add_argument("--timeout-seconds", type=float, default=10.0,
+                              help="timeout per richiesta, massimo 10 secondi")
+    remote_probe.add_argument("--candidate-position", type=int, choices=range(1, 7), default=1,
+                              help="posizione 1–6 nell'ordinamento BINARY dei video idonei; non è un cursore stabile")
+    remote_unique = commands.add_parser(
+        "remote-unique-probe", help="un gruppo SHA locale distinto; singolo controllo Fireshare GET-only",
+    )
+    remote_unique.add_argument("--live-read-only", action="store_true", required=True,
+                               help="abilita esplicitamente solo GET Fireshare (nessun upload/modifica)")
+    remote_unique.add_argument("--database", type=Path, required=True, help="database R1 esistente")
+    remote_unique.add_argument("--endpoint", required=True, help="origine HTTPS Fireshare, senza path")
+    remote_unique.add_argument("--max-items", type=int, choices=(1,), required=True, help="fisso a un elemento")
+    remote_unique.add_argument("--max-local-bytes", type=int, choices=(16 * 1024 * 1024,),
+                               required=True, help="fisso a 16 MiB per ID candidato")
+    remote_unique.add_argument("--timeout-seconds", type=float, default=10.0,
+                               help="timeout per richiesta, massimo 10 secondi")
+    remote_unique.add_argument("--candidate-position", type=int, choices=range(1, 7), default=None,
+                               help="gruppo SHA video 1–6 in ordine BINARY; non è un cursore stabile")
+    remote_unique.add_argument("--next-unobserved", action="store_true",
+                               help="sceglie il primo gruppo video senza osservazioni per endpoint; richiede --record-observation")
+    remote_unique.add_argument(
+        "--record-observation", action="store_true",
+        help="scrive una sola osservazione sanificata nel journal SQLite v7 (nessun upload)",
+    )
+    positive_control = commands.add_parser(
+        "remote-positive-control",
+        help="verifica GET-only un video; richiede watch link e token con prompt nascosti",
+    )
+    positive_control.add_argument("--live-read-only", action="store_true", required=True,
+                                  help="abilita esplicitamente solo GET Fireshare")
+    positive_control.add_argument("--endpoint", required=True, help="origine HTTPS Fireshare, senza path")
+    positive_control.add_argument("--max-items", type=int, choices=(1,), required=True,
+                                  help="fisso a un solo ID video")
+    positive_control.add_argument("--timeout-seconds", type=float, default=10.0,
+                                  help="timeout per richiesta, massimo 10 secondi")
+    plan = commands.add_parser("plan", help="anteprima locale non vincolante; nessuna verifica remota")
+    plan.add_argument("--volume-id", default=None, help="limita a una sorgente")
+    plan.add_argument("--database", type=Path, default=None, help="database SQLite (default: Application Support)")
+    plan.add_argument("--deduplicated-summary", action="store_true",
+                      help="riepilogo aggregato un rappresentante per SHA-256; sola lettura")
+    run = commands.add_parser("run", help="scansiona e verifica contenuti localmente; nessuna rete")
+    run.add_argument("--volume-id", required=True, help="ID stabile della sorgente già registrata")
+    run.add_argument("--local-only", action="store_true", required=True,
+                     help="consente solo scansione/hash locali; upload e rete disabilitati")
+    run.add_argument("--database", type=Path, default=None, help="database SQLite (default: Application Support)")
+    run.add_argument("--max-hash-files", type=_positive_limit, default=None,
+                     help="limita i nuovi tentativi di hash in questa esecuzione")
+    run.add_argument("--max-hash-bytes", type=_positive_limit, default=None,
+                     help="limita i byte dichiarati dei nuovi file hashati in questa esecuzione")
+    run.add_argument("--summary-only", action="store_true",
+                     help="stampa solo conteggi aggregati, senza identificatori o dettagli per file")
+    args = parser.parse_args(argv)
+
+    if args.command == "remote-positive-control":
+        try:
+            validate_probe_arguments(
+                endpoint=args.endpoint, max_items=args.max_items, timeout_seconds=args.timeout_seconds,
+            )
+            if not sys.stdin.isatty():
+                raise FireshareProbeError("authentication", "tty_required")
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    watch_url = getpass.getpass("Fireshare watch link (input hidden): ")
+            except Exception:
+                raise FireshareProbeError("reference", "watch_prompt_failed") from None
+            if not watch_url:
+                raise FireshareProbeError("reference", "watch_link_required")
+            validate_remote_watch_link(watch_url, args.endpoint)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    token = getpass.getpass("Fireshare access token (input hidden): ")
+            except Exception:
+                raise FireshareProbeError("authentication", "token_prompt_failed") from None
+            if not token:
+                raise FireshareProbeError("authentication", "token_required")
+            session = requests.Session()
+            try:
+                result = probe_known_remote_video(
+                    endpoint=args.endpoint, access_token=token, watch_url=watch_url, session=session,
+                    max_items=args.max_items, timeout_seconds=args.timeout_seconds,
+                )
+            finally:
+                session.close()
+            print(json.dumps({
+                "stage": result.stage, "result": result.outcome,
+                "capability_state": result.capability_state, "lookup_state": result.lookup_state,
+                "privacy": "unverified", "local_candidate_ready": False,
+                "exact_content_verified": False, "upload_authorized": False,
+                "error_code": result.error_code,
+            }, sort_keys=True))
+            return 0 if result.outcome in {
+                "remote_reference_present_at_check_time", "reported_absent_at_check_time",
+            } else 2
+        except FireshareProbeError as error:
+            print(json.dumps({
+                "stage": error.stage, "result": "indeterminate", "error_code": error.error_code,
+                "privacy": "unverified", "local_candidate_ready": False,
+                "exact_content_verified": False, "upload_authorized": False,
+            }, sort_keys=True))
+            return 2
+        except Exception:
+            print(json.dumps({
+                "stage": "probe", "result": "indeterminate", "error_code": "probe_failed",
+                "privacy": "unverified", "local_candidate_ready": False,
+                "exact_content_verified": False, "upload_authorized": False,
+            }, sort_keys=True))
+            return 2
+
+    if args.command == "reconcile-batch":
+        dry_run = not args.execute
+        mode = "dry_run" if dry_run else "execute"
+
+        def batch_error(stage: str, code: str, *, processed: int = 0) -> int:
+            print(json.dumps({
+                "mode": mode, "stage": stage, "result": "indeterminate",
+                "error_code": code, "processed": processed,
+                "privacy": "unverified", "exact_content_verified": False,
+                "upload_authorized": False,
+            }, sort_keys=True))
+            return 2
+
+        try:
+            if not dry_run and not (args.live_read_only and args.record_observations):
+                return batch_error(
+                    "arguments", "execute_requires_live_read_only_and_record_observations",
+                )
+            origin = validate_reconcile_batch_options(
+                endpoint=args.endpoint, max_items=args.max_items,
+                min_interval_seconds=args.min_interval_seconds,
+                timeout_seconds=args.timeout_seconds,
+            )
+            if dry_run:
+                progress = read_reconcile_batch_preflight(
+                    database_path=args.database, endpoint=origin,
+                    max_items=args.max_items,
+                    min_interval_seconds=args.min_interval_seconds,
+                    timeout_seconds=args.timeout_seconds,
+                )
+                print(json.dumps({
+                    "mode": "dry_run", "stage": "preflight", "result": "ok",
+                    "local_video_groups": progress.local_video_groups,
+                    "observed_groups": progress.observed_groups,
+                    "never_observed_groups": progress.never_observed_groups,
+                    "latest_exists_candidate": progress.latest_exists_candidate,
+                    "latest_absent_at_check_time": progress.latest_absent_at_check_time,
+                    "latest_indeterminate": progress.latest_indeterminate,
+                    "max_items": args.max_items,
+                    "min_interval_seconds": args.min_interval_seconds,
+                    "timeout_seconds": args.timeout_seconds,
+                    "capability_types": "not_checked", "remote_state": "unknown",
+                    "privacy": "unverified", "exact_content_verified": False,
+                    "upload_authorized": False, "token_required": False,
+                }, sort_keys=True))
+                return 0
+            try:
+                validate_existence_observation_target(database_path=args.database)
+            except ExistenceObservationError as error:
+                return batch_error("observation", error.code)
+            with reconcile_batch_lock(args.database):
+                progress = read_reconcile_batch_preflight(
+                    database_path=args.database, endpoint=origin,
+                    max_items=args.max_items,
+                    min_interval_seconds=args.min_interval_seconds,
+                    timeout_seconds=args.timeout_seconds,
+                )
+                if progress.never_observed_groups == 0:
+                    print(json.dumps({
+                        "mode": "execute", "stage": "preflight", "result": "no_candidates",
+                        "processed": 0, "max_items": args.max_items,
+                        "privacy": "unverified", "exact_content_verified": False,
+                        "upload_authorized": False,
+                    }, sort_keys=True))
+                    return 0
+                if not sys.stdin.isatty():
+                    return batch_error("authentication", "tty_required")
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        token = getpass.getpass("Fireshare access token (input hidden): ")
+                except Exception:
+                    return batch_error("authentication", "token_prompt_failed")
+                if not token:
+                    return batch_error("authentication", "token_required")
+
+                def batch_observation_recorder(observation):
+                    written = record_existence_observation(
+                        database_path=args.database, endpoint=observation.endpoint,
+                        content_sha256=observation.content_sha256,
+                        media_kind=observation.media_kind,
+                        fireshare_id=observation.fireshare_id,
+                        result=observation.result, checked_at=observation.checked_at,
+                        error_code=observation.error_code,
+                    )
+                    if not getattr(written, "inserted", False):
+                        raise ExistenceObservationError("observation_not_inserted")
+                    return written
+
+                session = requests.Session()
+                try:
+                    result = run_reconcile_batch(
+                        endpoint=origin, access_token=token, database_path=args.database,
+                        session=session, identity_resolver=resolve_volume_identity,
+                        observation_recorder=batch_observation_recorder,
+                        max_items=args.max_items,
+                        min_interval_seconds=args.min_interval_seconds,
+                        timeout_seconds=args.timeout_seconds,
+                    )
+                finally:
+                    session.close()
+            payload = {
+                "mode": "execute", "stage": "batch", "result": result.state,
+                "processed": result.processed,
+                "remote_exists_candidate": result.remote_exists_candidate,
+                "reported_absent_at_check_time": result.reported_absent_at_check_time,
+                "indeterminate": result.indeterminate,
+                "stopped_error_code": result.stopped_error_code,
+                "privacy": "unverified", "exact_content_verified": False,
+                "upload_authorized": False,
+            }
+            print(json.dumps(payload, sort_keys=True))
+            return 0 if result.completed else 2
+        except (ReconcileBatchError, FireshareProbeError) as error:
+            stage = getattr(error, "stage", "arguments")
+            code = getattr(error, "code", getattr(error, "error_code", "batch_failed"))
+            return batch_error(stage, code)
+        except Exception:
+            return batch_error("batch", "batch_failed")
+
+    if args.command == "reconcile-session":
+        dry_run = not args.execute
+        mode = "dry_run" if dry_run else "execute"
+
+        def session_error(stage: str, code: str, *, processed: int = 0) -> int:
+            print(json.dumps({
+                "mode": mode, "stage": stage, "result": "stopped",
+                "error_code": code, "processed": processed,
+                "privacy": "unverified", "exact_content_verified": False,
+                "upload_authorized": False,
+            }, sort_keys=True))
+            return 2
+
+        try:
+            if not dry_run:
+                if not (args.live_read_only and args.record_observations):
+                    return session_error(
+                        "arguments", "execute_requires_live_read_only_and_record_observations",
+                    )
+                if "--max-items" not in argv or "--max-runtime-seconds" not in argv:
+                    return session_error("arguments", "execute_requires_explicit_limits")
+            origin = validate_reconcile_session_options(
+                endpoint=args.endpoint, max_items=args.max_items,
+                max_runtime_seconds=args.max_runtime_seconds,
+                min_interval_seconds=args.min_interval_seconds,
+                timeout_seconds=args.timeout_seconds,
+            )
+            if dry_run:
+                progress = read_reconcile_session_preflight(
+                    database_path=args.database, endpoint=origin,
+                    max_items=args.max_items,
+                    max_runtime_seconds=args.max_runtime_seconds,
+                    min_interval_seconds=args.min_interval_seconds,
+                    timeout_seconds=args.timeout_seconds,
+                )
+                print(json.dumps({
+                    "mode": "dry_run", "stage": "preflight", "result": "ok",
+                    "local_video_groups": progress.local_video_groups,
+                    "observed_groups": progress.observed_groups,
+                    "never_observed_groups": progress.never_observed_groups,
+                    "latest_exists_candidate": progress.latest_exists_candidate,
+                    "latest_absent_at_check_time": progress.latest_absent_at_check_time,
+                    "latest_indeterminate": progress.latest_indeterminate,
+                    "max_items": args.max_items,
+                    "max_runtime_seconds": args.max_runtime_seconds,
+                    "min_interval_seconds": args.min_interval_seconds,
+                    "timeout_seconds": args.timeout_seconds,
+                    "capability_types": "not_checked", "remote_state": "unknown",
+                    "privacy": "unverified", "exact_content_verified": False,
+                    "upload_authorized": False, "token_required": False,
+                }, sort_keys=True))
+                return 0
+
+            try:
+                validate_existence_observation_target(database_path=args.database)
+            except ExistenceObservationError as error:
+                return session_error("observation", error.code)
+            with reconcile_batch_lock(args.database):
+                progress = read_reconcile_session_preflight(
+                    database_path=args.database, endpoint=origin,
+                    max_items=args.max_items,
+                    max_runtime_seconds=args.max_runtime_seconds,
+                    min_interval_seconds=args.min_interval_seconds,
+                    timeout_seconds=args.timeout_seconds,
+                )
+                if progress.never_observed_groups == 0:
+                    print(json.dumps({
+                        "mode": "execute", "stage": "preflight", "result": "no_candidates",
+                        "processed": 0, "privacy": "unverified",
+                        "exact_content_verified": False, "upload_authorized": False,
+                    }, sort_keys=True))
+                    return 0
+                if not sys.stdin.isatty():
+                    return session_error("authentication", "tty_required")
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        token = getpass.getpass("Fireshare access token (input hidden): ")
+                except KeyboardInterrupt:
+                    return session_error("interrupted", "interrupted")
+                except Exception:
+                    return session_error("authentication", "token_prompt_failed")
+                if not token:
+                    return session_error("authentication", "token_required")
+
+                def session_observation_recorder(observation):
+                    written = record_existence_observation(
+                        database_path=args.database, endpoint=observation.endpoint,
+                        content_sha256=observation.content_sha256,
+                        media_kind=observation.media_kind,
+                        fireshare_id=observation.fireshare_id,
+                        result=observation.result, checked_at=observation.checked_at,
+                        error_code=observation.error_code,
+                    )
+                    if not getattr(written, "inserted", False):
+                        raise ExistenceObservationError("observation_not_inserted")
+                    return written
+
+                session = requests.Session()
+                try:
+                    result = run_reconcile_session(
+                        endpoint=origin, access_token=token, database_path=args.database,
+                        session=session, identity_resolver=resolve_volume_identity,
+                        observation_recorder=session_observation_recorder,
+                        max_items=args.max_items,
+                        max_runtime_seconds=args.max_runtime_seconds,
+                        min_interval_seconds=args.min_interval_seconds,
+                        timeout_seconds=args.timeout_seconds,
+                    )
+                finally:
+                    session.close()
+            print(json.dumps({
+                "mode": "execute", "stage": "session", "result": result.state,
+                "processed": result.processed,
+                "remote_exists_candidate": result.remote_exists_candidate,
+                "reported_absent_at_check_time": result.reported_absent_at_check_time,
+                "indeterminate": result.indeterminate,
+                "elapsed_seconds": round(result.elapsed_seconds, 3),
+                "stopped_error_code": result.stopped_error_code,
+                "privacy": "unverified", "exact_content_verified": False,
+                "upload_authorized": False,
+            }, sort_keys=True))
+            return 0 if result.completed else 2
+        except KeyboardInterrupt:
+            return session_error("interrupted", "interrupted")
+        except (ReconcileBatchError, FireshareProbeError) as error:
+            stage = getattr(error, "stage", "arguments")
+            code = getattr(error, "code", getattr(error, "error_code", "session_failed"))
+            return session_error(stage, code)
+        except Exception:
+            return session_error("session", "session_failed")
+
+    if args.command == "remote-unique-probe":
+        try:
+            candidate_position = args.candidate_position or 1
+            if args.next_unobserved and not args.record_observation:
+                raise FireshareProbeError("arguments", "next_unobserved_requires_recording")
+            if (args.next_unobserved and args.candidate_position is not None
+                    and args.candidate_position != 1):
+                raise FireshareProbeError("arguments", "candidate_position_conflicts_with_next")
+            validate_probe_arguments(
+                endpoint=args.endpoint, max_items=args.max_items,
+                max_local_bytes=args.max_local_bytes, timeout_seconds=args.timeout_seconds,
+                candidate_position=candidate_position,
+            )
+            try:
+                database_exists = args.database.is_file()
+            except OSError:
+                database_exists = False
+            if not database_exists:
+                raise FireshareProbeError("arguments", "inventory_unavailable")
+            if args.record_observation:
+                try:
+                    validate_existence_observation_target(database_path=args.database)
+                except ExistenceObservationError as error:
+                    raise FireshareProbeError("observation", error.code) from None
+            lock_context = (reconcile_batch_lock(args.database)
+                            if args.record_observation else nullcontext())
+            with lock_context:
+                if not sys.stdin.isatty():
+                    raise FireshareProbeError("authentication", "tty_required")
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        token = getpass.getpass("Fireshare access token (input hidden): ")
+                except Exception:
+                    raise FireshareProbeError("authentication", "token_prompt_failed") from None
+                if not token:
+                    raise FireshareProbeError("authentication", "token_required")
+                def observation_recorder(observation):
+                    return record_existence_observation(
+                        database_path=args.database, endpoint=observation.endpoint,
+                        content_sha256=observation.content_sha256,
+                        media_kind=observation.media_kind, fireshare_id=observation.fireshare_id,
+                        result=observation.result, checked_at=observation.checked_at,
+                        error_code=observation.error_code,
+                    )
+
+                session = requests.Session()
+                try:
+                    result = probe_one_unique_verified_video(
+                        endpoint=args.endpoint, access_token=token, database_path=args.database,
+                        session=session, identity_resolver=resolve_volume_identity,
+                        max_items=args.max_items, max_local_bytes=args.max_local_bytes,
+                        timeout_seconds=args.timeout_seconds, candidate_position=candidate_position,
+                        observation_recorder=observation_recorder if args.record_observation else None,
+                        next_unobserved=args.next_unobserved,
+                    )
+                finally:
+                    session.close()
+                payload = {
+                    "stage": result.stage, "result": result.outcome,
+                    "capability_state": result.capability_state,
+                    "lookup_state": result.lookup_state, "privacy": result.privacy,
+                    "local_candidate_ready": result.local_candidate_ready,
+                    "exact_content_verified": False, "upload_authorized": False,
+                    "error_code": result.error_code,
+                }
+                if args.record_observation:
+                    payload["observation_recorded"] = result.observation_recorded is True
+                    if result.observation_error_code:
+                        payload["observation_error_code"] = result.observation_error_code
+                print(json.dumps(payload, sort_keys=True))
+                if args.record_observation and result.observation_recorded is not True:
+                    return 2
+                return 0 if result.outcome in {
+                    "remote_exists_candidate", "reported_absent_at_check_time",
+                } else 2
+        except FireshareProbeError as error:
+            error_payload = {"stage": error.stage, "result": "indeterminate",
+                             "error_code": error.error_code}
+            if args.record_observation:
+                error_payload["observation_recorded"] = False
+            print(json.dumps(error_payload, sort_keys=True))
+            return 2
+        except ReconcileBatchError as error:
+            error_payload = {"stage": error.stage, "result": "indeterminate",
+                             "error_code": error.code}
+            if args.record_observation:
+                error_payload["observation_recorded"] = False
+            print(json.dumps(error_payload, sort_keys=True))
+            return 2
+        except Exception:
+            error_payload = {"stage": "probe", "result": "indeterminate",
+                             "error_code": "probe_failed"}
+            if args.record_observation:
+                error_payload["observation_recorded"] = False
+            print(json.dumps(error_payload, sort_keys=True))
+            return 2
+
+    if args.command == "remote-probe":
+        try:
+            validate_probe_arguments(
+                endpoint=args.endpoint, max_items=args.max_items,
+                max_local_bytes=args.max_local_bytes, timeout_seconds=args.timeout_seconds,
+                candidate_position=args.candidate_position,
+            )
+            if not args.volume_id or args.volume_id != args.volume_id.strip():
+                raise FireshareProbeError("arguments", "invalid_volume_id")
+            try:
+                database_exists = args.database.is_file()
+            except OSError:
+                database_exists = False
+            if not database_exists:
+                raise FireshareProbeError("arguments", "inventory_unavailable")
+            if not sys.stdin.isatty():
+                raise FireshareProbeError("authentication", "tty_required")
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    token = getpass.getpass("Fireshare access token (input hidden): ")
+            except Exception:
+                raise FireshareProbeError("authentication", "token_prompt_failed") from None
+            if not token:
+                raise FireshareProbeError("authentication", "token_required")
+            session = requests.Session()
+            try:
+                result = probe_one_verified_video(
+                    endpoint=args.endpoint, access_token=token, volume_id=args.volume_id,
+                    database_path=args.database, session=session,
+                    identity_resolver=resolve_volume_identity, max_items=args.max_items,
+                    max_local_bytes=args.max_local_bytes, timeout_seconds=args.timeout_seconds,
+                    candidate_position=args.candidate_position,
+                )
+            finally:
+                session.close()
+            print(json.dumps({
+                "stage": result.stage, "result": result.outcome,
+                "capability_state": result.capability_state,
+                "lookup_state": result.lookup_state, "privacy": result.privacy,
+                "local_candidate_ready": result.local_candidate_ready,
+                "exact_content_verified": result.exact_content_verified,
+                "upload_authorized": False,
+                "error_code": result.error_code,
+            }, sort_keys=True))
+            return 0 if result.outcome in {"remote_exists_candidate", "reported_absent_at_check_time"} else 2
+        except FireshareProbeError as error:
+            print(json.dumps({"stage": error.stage, "result": "indeterminate",
+                              "error_code": error.error_code}, sort_keys=True))
+            return 2
+        except Exception:
+            print(json.dumps({"stage": "probe", "result": "indeterminate",
+                              "error_code": "probe_failed"}, sort_keys=True))
+            return 2
+
+    try:
+        if args.command == "migrate-v7":
+            result = run_v7_migration_workflow(
+                args.database, apply=args.apply, backup_dir=args.backup_dir,
+            )
+            if result.state == "preflight_ready":
+                print("PRECHECK PASS: inventario v6 leggibile; nessuna modifica o backup creato.")
+                print("Precondizione apply: nessun altro processo Clipper o writer deve usare il database.")
+            elif result.state == "already_current":
+                print("ALREADY CURRENT: schema v7 valido; nessuna modifica o backup creato.")
+            else:
+                print(f"MIGRATION PASS: v6→v7; backup SQLite verificato: {result.backup_path}")
+                print("integrity_check=ok; schema v7 valido; conteggi preservati; backup mantenuto.")
+            print("Conteggi preservati: " + ", ".join(f"{name}={count}" for name, count in result.preserved_counts))
+            return 0
+
+        if args.command == "reconcile-correlate":
+            (
+                probe_local_mode, probe_local_start, probe_local_item_count,
+                probe_error,
+            ) = _resolve_g2b_local_probe_request(args)
+            if probe_error is not None:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": probe_error,
+                    "exact_content_verified": False,
+                    "missing_confirmed": False,
+                    "privacy": "unverified",
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            probe_local_requested = probe_local_mode is not None
+            probe_local_batch_requested = probe_local_mode == "batch"
+            probe_batch_deadline = (
+                time.monotonic() + _G2B_BATCH_MAX_RUNTIME_SECONDS
+                if probe_local_batch_requested else None
+            )
+            if args.execute and not args.live_read_only:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "execute_requires_live_read_only", "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            if args.execute:
+                try:
+                    validate_catalog_timeout(args.timeout_seconds)
+                except CorrelationError as error:
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "arguments",
+                        "error_code": error.code, "upload_authorized": False,
+                    }, sort_keys=True))
+                    return 2
+            try:
+                local = read_absent_correlation_snapshot(
+                    database_path=args.database, endpoint=args.endpoint,
+                )
+            except CorrelationError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "preflight", "error_code": error.code,
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            if not args.execute:
+                local_mov = sum(item.extension == "mov" for item in local)
+                local_mp4 = sum(item.extension == "mp4" for item in local)
+                print("G2-A preflight — SQLite v7 read-only; nessuna rete, credenziale o media.")
+                print(f"Gruppi locali absent_at_check: {len(local)}; MOV={local_mov}; "
+                      f"MP4={local_mp4}; altri video={len(local) - local_mov - local_mp4}.")
+                print("Catalogo remoto: not_fetched. Per eseguire: --live-read-only --execute "
+                      "(credenziali admin con prompt nascosto).")
+                print("Flag: exact_content_verified=false; missing_confirmed=false; "
+                      "privacy=unverified; upload_authorized=false.")
+                print("G2-A è solo ranking per revisione: no_metadata_candidate non prova assenza.")
+                print("G2-B: comparator offline pronto; metadati locali non caricati; "
+                      "catalogo remoto non letto in dry-run.")
+                return 0
+            session = requests.Session()
+            try:
+                client = FireshareAdminCatalogClient(
+                    args.endpoint, session=session, timeout=args.timeout_seconds,
+                )
+            except CorrelationError as error:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments", "error_code": error.code,
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            if not sys.stdin.isatty():
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "authentication",
+                    "error_code": "tty_required", "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    username = getpass.getpass("Fireshare admin username (input hidden): ")
+                    password = getpass.getpass("Fireshare admin password (input hidden): ")
+            except Exception:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "authentication",
+                    "error_code": "credential_prompt_failed", "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            if not username or not password:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "authentication",
+                    "error_code": "credentials_required", "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            try:
+                client.login(username, password)
+                client.verify_admin()
+                remote = client.fetch_catalog()
+                quality = summarize_remote_metadata_quality(remote)
+                report = correlate_absent_metadata(local, remote)
+                probe_enrichment = None
+                probe_selected_item = None
+                probe_selected_items = ()
+                probe_ordered_enriched = ()
+                if probe_local_requested:
+                    try:
+                        allowlist, eligible = _g2b_local_probe_candidates(report)
+                        if not eligible:
+                            raise LocalMetadataReadError("no_local_probe_candidate")
+                        if probe_local_mode == "one":
+                            if probe_local_start >= len(eligible):
+                                raise LocalMetadataReadError("probe_local_one_index_out_of_range")
+                            selected = eligible[probe_local_start]
+                            metadata = _g2b_read_local_metadata(
+                                selected,
+                                database_path=args.database,
+                                allowlist=allowlist,
+                                timeout_seconds=args.timeout_seconds,
+                            )
+                            probe_enrichment = enrich_correlated_metadata(report, remote, [metadata])
+                            probe_selected_item = next(
+                                (item for item in probe_enrichment.items
+                                 if item.content_sha256 == selected.local.content_sha256),
+                                None,
+                            )
+                            if probe_selected_item is None:
+                                raise CorrelationError("local_probe_comparison_failed")
+                            probe_selected_items = (selected,)
+                        else:
+                            if probe_local_start >= len(eligible):
+                                raise LocalMetadataReadError("probe_local_start_index_out_of_range")
+                            if probe_local_start + probe_local_item_count > len(eligible):
+                                raise LocalMetadataReadError("probe_local_range_out_of_bounds")
+                            (
+                                probe_enrichment, selected_items, batch_attempted,
+                                batch_succeeded,
+                            ) = _run_g2b_local_probe_batch(
+                                report=report,
+                                remote=remote,
+                                eligible=eligible,
+                                allowlist=allowlist,
+                                start_index=probe_local_start,
+                                item_count=probe_local_item_count,
+                                database_path=args.database,
+                                timeout_seconds=args.timeout_seconds,
+                                deadline=probe_batch_deadline,
+                            )
+                            probe_selected_items = tuple(selected_items)
+                            enriched_by_sha = {
+                                item.content_sha256: item for item in probe_enrichment.items
+                            }
+                            ordered_enriched = []
+                            for selected in probe_selected_items:
+                                enriched = enriched_by_sha.get(selected.local.content_sha256)
+                                if enriched is None:
+                                    raise CorrelationError("local_probe_comparison_failed")
+                                ordered_enriched.append(enriched)
+                            probe_ordered_enriched = tuple(ordered_enriched)
+                    except _LocalProbeBatchFailure as error:
+                        print(json.dumps({
+                            "result": "indeterminate",
+                            "stage": "local_probe_batch",
+                            "error_code": error.code,
+                            "attempted": error.attempted,
+                            "succeeded": error.succeeded,
+                            "failed_index": error.failed_index,
+                            "completeness": "not_verified",
+                            "exact_content_verified": False,
+                            "missing_confirmed": False,
+                            "privacy": "unverified",
+                            "upload_authorized": False,
+                        }, sort_keys=True))
+                        return 2
+                    except (LocalMetadataReadError, CorrelationError) as error:
+                        if probe_local_batch_requested:
+                            print(json.dumps({
+                                "result": "indeterminate",
+                                "stage": "local_probe_batch",
+                                "error_code": error.code,
+                                "attempted": 0,
+                                "succeeded": 0,
+                                "failed_index": None,
+                                "completeness": "not_verified",
+                                "exact_content_verified": False,
+                                "missing_confirmed": False,
+                                "privacy": "unverified",
+                                "upload_authorized": False,
+                            }, sort_keys=True))
+                        else:
+                            print(json.dumps({
+                                "result": "indeterminate", "stage": "local_probe",
+                                "error_code": error.code,
+                                "exact_content_verified": False,
+                                "missing_confirmed": False,
+                                "privacy": "unverified",
+                                "upload_authorized": False,
+                            }, sort_keys=True))
+                        return 2
+                    except Exception:
+                        if probe_local_batch_requested:
+                            print(json.dumps({
+                                "result": "indeterminate",
+                                "stage": "local_probe_batch",
+                                "error_code": "local_probe_batch_failed",
+                                "attempted": 0,
+                                "succeeded": 0,
+                                "failed_index": None,
+                                "completeness": "not_verified",
+                                "exact_content_verified": False,
+                                "missing_confirmed": False,
+                                "privacy": "unverified",
+                                "upload_authorized": False,
+                            }, sort_keys=True))
+                        else:
+                            print(json.dumps({
+                                "result": "indeterminate", "stage": "local_probe",
+                                "error_code": "local_probe_failed",
+                                "exact_content_verified": False,
+                                "missing_confirmed": False,
+                                "privacy": "unverified",
+                                "upload_authorized": False,
+                            }, sort_keys=True))
+                        return 2
+                summary = report.summary
+                print("G2-A correlazione metadata — candidate-only; nessun upload autorizzato.")
+                print(f"Gruppi locali absent_at_check: {summary.total_groups}; "
+                      f"MOV={summary.local_mov}; MP4={summary.local_mp4}; "
+                      f"altri video={summary.local_other_video}.")
+                print(f"Catalogo: records={summary.catalog_records}; "
+                      "scope=single_unpaginated_GET; completeness=not_verified.")
+                print(f"Esiti: possible_metadata_match={summary.possible_metadata_match}; "
+                      f"ambiguous={summary.ambiguous}; "
+                      f"no_metadata_candidate={summary.no_metadata_candidate}; "
+                      f"insufficient_evidence={summary.insufficient_evidence}.")
+                print("Flag: exact_content_verified=false; missing_confirmed=false; "
+                      "privacy=unverified; upload_authorized=false.")
+                print("G2-A non modifica metadati, non legge media e non interpreta un esito "
+                      "come assenza o autorizzazione ad upload.")
+                print(f"G2-B metadati remoti: records={quality.records}; "
+                      f"duration_ok={quality.duration_ok}; "
+                      f"duration_unavailable={quality.duration_unavailable}; "
+                      f"duration_unknown_zero={quality.duration_unknown_zero}; "
+                      f"duration_malformed={quality.duration_malformed}.")
+                print(f"G2-B dimensioni/codec remoti: dimensions_ok={quality.dimensions_ok}; "
+                      f"dimensions_partial={quality.dimensions_partial}; "
+                      f"dimensions_unavailable={quality.dimensions_unavailable}; "
+                      f"dimensions_malformed={quality.dimensions_malformed}; "
+                      f"codec_ok={quality.codec_ok}; "
+                      f"codec_unavailable={quality.codec_unavailable}; "
+                      f"codec_malformed={quality.codec_malformed}.")
+                if probe_local_batch_requested:
+                    enrichment = probe_enrichment.summary
+                    print(f"G2-B confronto locale-remoto: computed_for_{batch_succeeded}_review_items; "
+                          "completeness=not_verified; candidate-only; exact_content_verified=false; "
+                          "missing_confirmed=false; privacy=unverified; upload_authorized=false.")
+                    print(f"G2-B batch locale: start_index={probe_local_start}; "
+                          f"requested_items={probe_local_item_count}; attempted={batch_attempted}; "
+                          f"succeeded={batch_succeeded}; one_file_at_a_time=true; "
+                          "local_media_read=true; source_identity_and_fingerprint_verified=true.")
+                    print(f"G2-B esiti arricchimento: possible_reviewed={enrichment.possible_reviewed}; "
+                          f"ambiguous_reviewed={enrichment.ambiguous_reviewed}; "
+                          f"metadata_consistent={enrichment.metadata_consistent}; "
+                          f"metadata_conflict_signal={enrichment.metadata_conflict_signal}; "
+                          f"metadata_mixed_signal={enrichment.metadata_mixed_signal}; "
+                          f"metadata_unknown={enrichment.metadata_unknown}; "
+                          f"metadata_not_compared={enrichment.metadata_not_compared}.")
+                    for offset, item in enumerate(probe_ordered_enriched):
+                        print(f"G2-B batch item: index={probe_local_start + offset}; "
+                              f"metadata_outcome={item.metadata_outcome}; "
+                              f"duration_signal={item.duration_signal}; "
+                              f"resolution_signal={item.resolution_signal}; "
+                              f"codec_signal={item.codec_signal}; "
+                              f"candidate_count={item.candidate_count}.")
+                    print("G2-B limiti: same metadata non prova same bytes; nessuno skip, upload o "
+                          "conferma di assenza; valori grezzi durata/risoluzione/codec non pubblicati.")
+                elif probe_local_requested:
+                    enrichment = probe_enrichment.summary
+                    print("G2-B confronto locale-remoto: computed_for_one_review_item; "
+                          "candidate-only; exact_content_verified=false; "
+                          "missing_confirmed=false; privacy=unverified; upload_authorized=false.")
+                    print(f"G2-B probe locale: index={probe_local_start}; "
+                          "one_file=true; local_media_read=true; "
+                          "source_identity_and_fingerprint_verified=true.")
+                    print(f"G2-B esiti arricchimento: possible_reviewed={enrichment.possible_reviewed}; "
+                          f"ambiguous_reviewed={enrichment.ambiguous_reviewed}; "
+                          f"metadata_consistent={enrichment.metadata_consistent}; "
+                          f"metadata_conflict_signal={enrichment.metadata_conflict_signal}; "
+                          f"metadata_mixed_signal={enrichment.metadata_mixed_signal}; "
+                          f"metadata_unknown={enrichment.metadata_unknown}; "
+                          f"metadata_not_compared={enrichment.metadata_not_compared}.")
+                    print(f"G2-B segnali metadati: selected_outcome={probe_selected_item.metadata_outcome}; "
+                          f"duration_signal={probe_selected_item.duration_signal}; "
+                          f"resolution_signal={probe_selected_item.resolution_signal}; "
+                          f"codec_signal={probe_selected_item.codec_signal}; "
+                          f"candidate_count={probe_selected_item.candidate_count}.")
+                    print("G2-B limiti: same metadata non prova same bytes; nessuno skip, upload o "
+                          "conferma di assenza; valori grezzi durata/risoluzione/codec non pubblicati.")
+                else:
+                    print("G2-B confronto locale-remoto: not_computed (metadati locali non caricati); "
+                          "comparator offline-only; exact_content_verified=false; "
+                          "missing_confirmed=false; privacy=unverified; upload_authorized=false.")
+                return 0
+            except CorrelationError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "catalog", "error_code": error.code,
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            except Exception:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "catalog",
+                    "error_code": "catalog_failed", "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            finally:
+                session.close()
+
+        if args.command == "reconcile-audit":
+            audit = read_reconcile_audit(database_path=args.database, endpoint=args.endpoint)
+            print("Audit riconciliazione video — gruppi SHA-256 locali eleggibili; sola lettura SQLite.")
+            print(f"Gruppi video locali: {audit.local_video_groups}; osservati per endpoint: "
+                  f"{audit.observed_groups}; mai osservati: {audit.never_observed_groups}.")
+            print(f"Totale per stato: candidate={sum(item.remote_exists_candidate for item in audit.categories)}; "
+                  f"absent_at_check={sum(item.reported_absent_at_check_time for item in audit.categories)}; "
+                  f"indeterminate={sum(item.indeterminate for item in audit.categories)}; "
+                  f"never={sum(item.never_observed for item in audit.categories)}.")
+            print("Ripartizione per estensione locale (mixed = stesso SHA con estensioni diverse):")
+            for category in audit.categories:
+                print(f"  {category.extension}: gruppi={category.total_groups}; "
+                      f"candidate={category.remote_exists_candidate}; "
+                      f"absent_at_check={category.reported_absent_at_check_time}; "
+                      f"indeterminate={category.indeterminate}; "
+                      f"never={category.never_observed}.")
+            print("Flag: upload_authorized=false; exact_content_verified=false; privacy=unverified; "
+                  "remote_state=unknown; capability_types=not_checked; source_mount_verified=false.")
+            print("Nota: la compatibilità server non è verificata; absent vale solo al momento del check; "
+                  "candidate è xxh3_128 dei primi 16 MiB, non SHA-256 remoto completo. "
+                  "Nessun accesso ai media o rete.")
+            return 0
+
+        if args.command == "reconcile-progress":
+            summary = read_reconcile_progress(database_path=args.database, endpoint=args.endpoint)
+            print("Progress riconciliazione video — gruppi SHA-256 locali eleggibili; sola lettura SQLite.")
+            print(f"Gruppi video locali riconosciuti: {summary.local_video_groups}; osservati per endpoint: "
+                  f"{summary.observed_groups}; mai osservati: {summary.never_observed_groups}.")
+            print(f"Ultimo esito per gruppo: presenti candidati={summary.latest_exists_candidate}; "
+                  f"assenza osservata al controllo={summary.latest_absent_at_check_time}; "
+                  f"indeterminate={summary.latest_indeterminate}.")
+            print("Esito remoto attuale: sconosciuto; tipi supportati lato server: non controllati. "
+                  "Le osservazioni xxh3 del prefisso non provano SHA-256 remoto, privacy, "
+                  "assenza permanente o autorizzazione upload. Nessun accesso ai media o rete.")
+            return 0
+
+        if args.command == "reconcile-status":
+            summary = read_existence_observation_summary(database_path=args.database)
+            if not summary.initialized:
+                print("Osservazioni di esistenza Fireshare: schema v6 o precedente, non inizializzate.")
+                print("Nessuna migrazione automatica; lettura SQLite-only, nessuna rete o modifica.")
+                return 0
+            print("Osservazioni di esistenza Fireshare — storico append-only; sola lettura SQLite.")
+            print(f"Totale osservazioni: {summary.total_observations}; candidati esistenti: "
+                  f"{summary.remote_exists_candidate}; assenze osservate: "
+                  f"{summary.reported_absent_at_check_time}; indeterminate: {summary.indeterminate}.")
+            if summary.latest_checked_at:
+                print(f"Ultimo controllo registrato (UTC): {summary.latest_checked_at}.")
+            print("Questi conteggi non provano identità completa del contenuto, assenza permanente, "
+                  "privacy o autorizzazione all'upload.")
+            return 0
+
+        if args.command == "duplicates":
+            summary = read_local_duplicate_summary(database_path=args.database)
+            print("Duplicati locali esatti — SHA-256 completo; solo occorrenze attive; history esclusa.")
+            print(f"Occorrenze attive: {summary.active_occurrences}; hash eleggibili: "
+                  f"{summary.verified_eligible_occurrences}; verificati da rivedere esclusi: "
+                  f"{summary.verified_review_required}; non verificati/senza hash: "
+                  f"{summary.unverified_occurrences}; pending import: {summary.pending_import_occurrences}.")
+            print(f"Gruppi duplicati: {summary.duplicate_groups}; copie extra: {summary.extra_copies}; "
+                  f"gruppi tra sorgenti: {summary.cross_source_groups}.")
+            print("Ambito: hash locale esatto; contenuti storici esclusi; stato remoto sconosciuto. "
+                  "Nessun accesso alle sorgenti, rete o modifica del database.")
+            return 0
+
+        if args.command == "config":
+            result = scan_source(args.root, volume_id=args.volume_id, policy=ImportPolicy(args.policy),
+                                 database_path=args.database, identity_resolver=resolve_volume_identity)
+            mode = "baseline, nessun import dell'esistente" if result.policy == ImportPolicy.BASELINE else "storico"
+            baseline_count = sum(entry.disposition == "baseline" for entry in result.entries)
+            pending_count = sum(entry.disposition == "pending_import" for entry in result.entries)
+            print(f"Sorgente {result.volume_id}: {result.discovered} file inventariati ({mode}; "
+                  f"{baseline_count} baseline, {pending_count} pending import); "
+                  f"{result.added} nuovi/versioni, {result.unchanged} invariati.")
+            print("Identità persistente del volume verificata dal sistema operativo; solo inventario locale, nessun upload.")
+            return 0
+
+        if args.command == "run":
+            result = run_local_only(
+                args.volume_id, database_path=args.database,
+                max_hash_files=args.max_hash_files, max_hash_bytes=args.max_hash_bytes,
+            )
+            if args.summary_only:
+                verified = sum(item.newly_verified for item in result.items)
+                already = sum(item.already_verified for item in result.items)
+                file_deferred = sum(item.outcome == "deferred_hash_file_limit" for item in result.items)
+                byte_deferred = sum(item.outcome == "deferred_hash_byte_limit" for item in result.items)
+                reviews = sum(item.outcome == "review_required" for item in result.items)
+                failures = sum(item.outcome in {"source_unavailable", "source_changed"} for item in result.items)
+                failures += int(result.error is not None)
+                print("R1 run locale — riepilogo aggregato; nessun accesso remoto/upload.")
+                print(f"Scansionati: {result.scanned}; verificati in questa esecuzione: {verified}; "
+                      f"già verificati: {already}.")
+                print(f"Differiti per budget: {file_deferred + byte_deferred} "
+                      f"(limite file: {file_deferred}, limite byte: {byte_deferred}); "
+                      f"review: {reviews}; fallimenti: {failures}.")
+                if result.error:
+                    print("Run non completato: sorgente non disponibile o scansione non stabile; "
+                          "dettagli dei file omessi.")
+                if failures or reviews:
+                    print("Prossimo passo: risolvere disponibilità/review e ripetere il run locale; "
+                          "nessun upload è autorizzato da questo esito.")
+                elif file_deferred or byte_deferred:
+                    print("Prossimo passo: ripetere con gli stessi limiti per continuare dai pending; "
+                          "nessun upload eseguito.")
+                else:
+                    print("Prossimo passo: verifiche locali completate per gli elementi selezionati; "
+                          "lo stato remoto resta sconosciuto.")
+                return 1 if failures else 0
+
+            policy_name = result.policy.value if result.policy else "unknown"
+            print(f"Run locale {result.volume_id} [{policy_name}]: "
+                  f"{result.scanned} file scansionati, {result.added} nuovi/versioni; nessuna rete o upload.")
+            if result.error:
+                print(f"Esito: {result.error}")
+                return 1
+            for item in result.items[:50]:
+                suffix = f" sha256={item.sha256}" if item.sha256 else ""
+                remote = " remote=unknown" if item.sha256 else ""
+                print(f"{item.relative_path} | {item.outcome}{suffix}{remote}")
+            if len(result.items) > 50:
+                print(f"... altri {len(result.items) - 50} elementi omessi.")
+            item_failures = any(
+                item.outcome in {"source_unavailable", "source_changed"} for item in result.items
+            )
+            return 1 if item_failures else 0
+
+        if args.command == "plan" and args.deduplicated_summary:
+            if args.volume_id is not None:
+                print("Errore R1: --deduplicated-summary non supporta --volume-id.", file=sys.stderr)
+                return 2
+            summary = read_local_deduplicated_plan_summary(database_path=args.database)
+            print("PIANO LOCALE DEDUPLICATO — snapshot SQLite read-only; nessun accesso alle sorgenti, rete o Fireshare.")
+            print(f"Occorrenze attive: {summary.active_occurrences}; eleggibili historic pending import: "
+                  f"{summary.eligible_occurrences}.")
+            print(f"Contenuti distinti (un rappresentante per SHA-256): {summary.unique_content_groups}; "
+                  f"occorrenze locali ridondanti: {summary.redundant_local_occurrences}.")
+            print(f"Gruppi duplicati: {summary.duplicate_groups}; gruppi tra sorgenti: {summary.cross_source_groups}.")
+            print(f"Escluse: {summary.excluded_review_required} review, {summary.excluded_unverified} non verificate, "
+                  f"{summary.excluded_baseline} baseline, {summary.excluded_non_historic} non historic.")
+            print("Una sola voce canonica per SHA-256; percorsi, volume ID e hash non sono mostrati.")
+            print("Stato remoto sconosciuto; la selezione non prova che il file locale sia immutato né che il contenuto "
+                  "sia assente dal server.")
+            return 0
+
+        summaries = read_source_status(database_path=args.database, volume_id=args.volume_id)
+        if not summaries:
+            print("Nessuna sorgente registrata nell'inventario locale.")
+            return 0
+        if args.command == "status":
+            for item in summaries:
+                print(f"{item.volume_id} [{item.policy.value}]: {item.total} file; "
+                      f"{item.baseline} baseline, {item.pending_import} pending import, "
+                      f"{item.verified} hash verificati, {item.unverified} non verificati, "
+                      f"{item.review_required} da rivedere.")
+            print("Lettura del solo database; sorgenti non scansionate.")
+            return 0
+
+        entries = read_local_plan(database_path=args.database, volume_id=args.volume_id)
+        total_pending = sum(item.pending_import for item in summaries)
+        print("PIANO LOCALE PARZIALE — snapshot SQLite; nessun accesso alle sorgenti, rete o Fireshare.")
+        print(f"{total_pending} record pending import; nessuna azione remota determinata.")
+        for entry in entries:
+            state = "REVIEW" if entry.review_required else entry.verification_state.upper()
+            print(f"{entry.volume_id} | {entry.relative_path} | {state}")
+        if total_pending > len(entries):
+            print(f"... altri {total_pending - len(entries)} record non mostrati (limite preview 50).")
+        print("L'hash verificato e l'assenza di review non confermano deduplica remota né autorizzano un upload.")
+        return 0
+    except MigrationWorkflowError as error:
+        print(f"Migrazione R1 non eseguita/completata: {error.code}; verificare backup e stato database.", file=sys.stderr)
+        return 2
+    except Exception as error:
+        if args.command in {"duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "reconcile-correlate"} or (args.command == "plan" and args.deduplicated_summary):
+            print(f"Errore R1: database non leggibile o schema non valido ({type(error).__name__}); dettagli omessi.", file=sys.stderr)
+        elif args.command == "run" and args.summary_only:
+            print(f"Errore R1: operazione interrotta ({type(error).__name__}); dettagli omessi.", file=sys.stderr)
+        else:
+            print(f"Errore R1: {error}", file=sys.stderr)
+        return 1
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) >= 2 and argv[0] == "r1" and argv[1] in {"config", "status", "duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "reconcile-correlate", "reconcile-batch", "reconcile-session", "migrate-v7", "remote-probe", "remote-unique-probe", "remote-positive-control", "plan", "run", "--help", "-h"}:
+        return _r1_main(argv[1:])
+    parser = argparse.ArgumentParser(
+        description="Clipper — Game Clip Organizer",
+        epilog="Inventario locale R1: clipper r1 {config,status,duplicates,reconcile-status,reconcile-progress,reconcile-audit,reconcile-correlate,reconcile-batch,reconcile-session,migrate-v7,remote-probe,remote-unique-probe,remote-positive-control,plan,run} --help",
+    )
     parser.add_argument("files", nargs="*", type=Path, metavar="FILE",
                         help="File specifici da processare (solo nome, cercati nell'inbox)")
     parser.add_argument("--config", type=Path, default=None,
@@ -649,7 +2033,7 @@ def main() -> int:
                         help="Processa solo clip a partire da questa data (es: 2025-01-15 o 20250115)")
     parser.add_argument("--to", dest="date_to", metavar="DATA",
                         help="Processa solo clip fino a questa data inclusa (es: 2025-03-01 o 20250301)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     setup_logging(args.verbose)
     log = logging.getLogger("clipper")
