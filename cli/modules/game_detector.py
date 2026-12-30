@@ -9,7 +9,9 @@ Flusso:
 
 import base64
 import io
+import json
 import logging
+import re
 import shutil
 import time
 from pathlib import Path
@@ -252,63 +254,162 @@ def _to_base64(image_path: Path, max_side: int) -> str:
         return base64.b64encode(buf.getvalue()).decode()
 
 
+_JSON_VISION_PROMPT = (
+    "Identify the video game shown in these gameplay frames. "
+    "Respond ONLY with a JSON object: {\"game\": \"<official game title or unknown>\", "
+    "\"confidence\": \"high\"|\"medium\"|\"low\"}."
+)
+
+
+def _parse_vision_game_response(text: str) -> tuple[str | None, str]:
+    """Parse JSON {game, confidence} from a VLM reply, with plain-text fallback."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None, "low"
+    # Strip optional markdown code fences
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            raw_game = parsed.get("game")
+            conf = str(parsed.get("confidence", "medium")).strip().lower()
+            if conf not in ("high", "medium", "low"):
+                conf = "medium"
+            if isinstance(raw_game, str):
+                name = raw_game.strip()
+                if name and name.lower() not in ("unknown", "none", "n/a"):
+                    return name, conf
+            return None, "low"
+    except (ValueError, TypeError):
+        pass
+    first_line = cleaned.splitlines()[0].strip().strip('"').strip("'")
+    if first_line and first_line.lower() not in ("unknown", "none", "n/a"):
+        return first_line, "medium"
+    return None, "low"
+
+
+def _detect_game_openai_compatible(
+    sample: list[Path], vision_cfg: dict, max_side: int,
+) -> tuple[str | None, str]:
+    """Call any OpenAI-compatible /chat/completions endpoint (MLX, LM Studio, Ollama /v1, cloud)."""
+    base_url = str(vision_cfg.get("base_url", "")).strip()
+    model = str(vision_cfg.get("model", "")).strip()
+    if not base_url or not model:
+        return None, "low"
+    timeout = float(vision_cfg.get("timeout", 60))
+    api_key = str(vision_cfg.get("api_key", "")).strip()
+    enable_thinking = bool(vision_cfg.get("enable_thinking", False))
+
+    content: list[dict] = [{"type": "text", "text": _JSON_VISION_PROMPT}]
+    for frame in sample:
+        b64 = _to_base64(frame, max_side)
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+        })
+
+    payload: dict = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": 0.1,
+        "max_tokens": 64,
+    }
+    if not enable_thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        body = resp.json()
+        message = body["choices"][0]["message"]["content"]
+        return _parse_vision_game_response(str(message))
+    except Exception as e:
+        logger.debug("Errore analisi vision OpenAI-compatible: %s", e)
+        return None, "low"
+
+
 def detect_game(frame_paths: list[Path], config: dict, keep_loaded: bool = True) -> str | None:
     """
     Identifica il gioco da 1-3 frame campionati (primo, centrale, ultimo).
-    keep_loaded=True  → mantieni il modello in RAM dopo l'uso (default: run multi-clip).
-    keep_loaded=False → scarica il modello dopo l'ultimo frame (ultima clip della run).
-    Ritorna il nome del gioco o None se non rilevato.
+    Supporta endpoint OpenAI-compatible (es. MLX, LM Studio, Ollama /v1, cloud)
+    tramite sezione config ``vision:``, oppure il fallback nativo Ollama.
+    Ritorna il nome del gioco (canonizzato via IGDB se configurato) o None.
     """
     if not frame_paths:
         return None
 
-    base_url = config["ollama"]["base_url"]
-    model = config["models"]["vision"]
-    timeout = config["ollama"]["timeout"]
-    max_side = config["processing"].get("frame_resize", 672)
-
+    max_side = config.get("processing", {}).get("frame_resize", 672)
     n = len(frame_paths)
     indices = sorted(set([0, n // 2, n - 1]))
     sample = [frame_paths[i] for i in indices]
 
-    votes: list[str] = []
-    url = f"{base_url.rstrip('/')}/api/generate"
+    vision_cfg = config.get("vision") or {}
+    provider = str(vision_cfg.get("provider", "")).strip().lower()
+    use_openai = provider == "openai_compatible" or (not provider and bool(vision_cfg.get("base_url")))
 
-    for i, frame in enumerate(sample):
-        is_last = i == len(sample) - 1
-        # Scarica dalla RAM solo sull'ultimo frame dell'ultima clip della run
-        unload = is_last and not keep_loaded
-        try:
-            payload = {
-                "model": model,
-                "prompt": _VISION_PROMPT,
-                "images": [_to_base64(frame, max_side)],
-                "stream": False,
-                "keep_alive": 0 if unload else "5m",
-                "options": {"temperature": 0.1, "num_predict": 20},
-            }
-            resp = requests.post(url, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            name = resp.json().get("response", "").strip()
-            if name and name.lower() not in ("unknown", ""):
-                votes.append(name)
-                logger.debug("Frame %d → '%s'", i + 1, name)
-        except Exception as e:
-            logger.debug("Errore analisi frame %d: %s", i + 1, e)
+    candidate: str | None = None
+    if use_openai:
+        candidate, confidence = _detect_game_openai_compatible(sample, vision_cfg, max_side)
+        logger.debug("Vision OpenAI-compatible → %r (confidence=%s)", candidate, confidence)
+    else:
+        base_url = config["ollama"]["base_url"]
+        model = config["models"]["vision"]
+        timeout = config["ollama"]["timeout"]
 
-    if not votes:
+        votes: list[str] = []
+        url = f"{base_url.rstrip('/')}/api/generate"
+
+        for i, frame in enumerate(sample):
+            is_last = i == len(sample) - 1
+            # Scarica dalla RAM solo sull'ultimo frame dell'ultima clip della run
+            unload = is_last and not keep_loaded
+            try:
+                payload = {
+                    "model": model,
+                    "prompt": _VISION_PROMPT,
+                    "images": [_to_base64(frame, max_side)],
+                    "stream": False,
+                    "keep_alive": 0 if unload else "5m",
+                    "options": {"temperature": 0.1, "num_predict": 20},
+                }
+                resp = requests.post(url, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                name = resp.json().get("response", "").strip()
+                if name and name.lower() not in ("unknown", ""):
+                    votes.append(name)
+                    logger.debug("Frame %d → '%s'", i + 1, name)
+            except Exception as e:
+                logger.debug("Errore analisi frame %d: %s", i + 1, e)
+
+        if votes:
+            candidate = max(set(votes), key=votes.count)
+
+    if not candidate:
         return None
 
-    candidate = max(set(votes), key=votes.count)
-    if config.get("igdb") and not validate_game_igdb(candidate, config):
+    igdb_cfg = config.get("igdb") or {}
+    if igdb_cfg.get("client_id") and igdb_cfg.get("client_secret"):
+        canonical = validate_game_igdb(candidate, config)
+        if canonical:
+            logger.info("Gioco rilevato da vision (IGDB): %s → %s", candidate, canonical)
+            return canonical
         logger.debug("Vision candidate '%s' non riconosciuto da IGDB", candidate)
     logger.info("Gioco rilevato da vision: %s", candidate)
     return candidate
 
 
 def unload_vision_model(config: dict) -> None:
-    """Scarica il modello vision dalla RAM di Ollama (keep_alive=0 senza immagini)."""
+    """Scarica il modello vision dalla RAM di Ollama (no-op per server OpenAI-compatible)."""
     try:
+        vision_cfg = config.get("vision") or {}
+        if str(vision_cfg.get("provider", "")).strip().lower() == "openai_compatible":
+            return
         base_url = config["ollama"]["base_url"]
         model = config["models"].get("vision")
         if not model:
