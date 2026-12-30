@@ -27,7 +27,7 @@ Evidenze **owner-reported** sul database reale SQLite v7 (`inventory.sqlite3`, b
 | **G2-B — Confronto metadati locali** | **PASS (49/49)** | Indici `0–3` (4/4) e batch `4–48` (45/45 `succeeded`, `--use-keychain`, 2026-12-30). Nel batch 4–48: **38 `metadata_consistent`, 1 `metadata_unknown`, 6 `metadata_not_compared`**, 0 conflitti; totale **42/49 `metadata_consistent`**. |
 | **G3 — Prontezza upload negativi** | **NOT RUN** | Rivalidazione locale e fresh lookup immediato prima di eventuali POST. |
 | **G4 — Privacy tecnica** | **PASS (default)** | `r1 privacy-check` live owner-reported (2026-12-30): `app_config.video_defaults.private=true`. Readback privacy sul singolo media resta parte del pilot G5. |
-| **G5 — Import controllato** | **PILOT PASS (1/38)** | Primo upload reale `r1 upload-pilot` (`candidate_index=0`, 2026-12-30): G4 fresco `true`, HTTP `201` (`accepted_not_indexed`), readback successivo **`available=true`, `private=true`, `state=private_verified_candidate`, `observation_saved=true`**. Rebase `st_dev` eseguito con Volume UUID invariato (`41/41` e `806/806 unchanged`). |
+| **G5 — Import controllato** | **PASS (38/38 verificati)** | Pilot (`1/1`) + batch `r1 upload-batch` (`37/37`) tutti HTTP `201`, `remaining=0`, `stopped_error_code=null`, `--use-keychain`, G4 fresco `true`. Readback finale owner-reported (2026-12-30): **`total=38`, `private_verified=38`, `other=0`, `indeterminate=0`**. **F1 chiuso per i video storici.** |
 
 I dettagli completi dei gate sono in [F1-POST-RECONCILIATION-GATES.md](operations/F1-POST-RECONCILIATION-GATES.md).
 

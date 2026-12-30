@@ -152,6 +152,49 @@ class UploadPilotCliTests(unittest.TestCase):
         for secret in ("admin-user", "admin-pass", "tok-secret", "clip_a.mp4", "op-1234", ENDPOINT):
             self.assertNotIn(secret, rendered)
 
+    def test_upload_batch_happy_path_and_stop_on_error(self):
+        local = (
+            LocalAbsentContent(content_sha256="a" * 64, relative_path="clip_a.mp4", extension="mp4", volume_id="vol-1"),
+            LocalAbsentContent(content_sha256="b" * 64, relative_path="clip_b.mp4", extension="mp4", volume_id="vol-1"),
+            LocalAbsentContent(content_sha256="c" * 64, relative_path="clip_c.mp4", extension="mp4", volume_id="vol-1"),
+        )
+        session = FakeSession([
+            FakeResponse(200, {}),
+            FakeResponse(200, {"authenticated": True, "admin": True, "permissions": []}),
+            FakeResponse(200, {"app_config": {"video_defaults": {"private": True}}}),
+            FakeResponse(200, {"videos": []}),
+        ])
+        results = [
+            UploadResult(UploadState.ACCEPTED_NOT_INDEXED, FireshareMediaKind.VIDEO, "1" * 32, "op-1", 201),
+            UploadResult(UploadState.DUPLICATE_CANDIDATE, FireshareMediaKind.VIDEO, "2" * 32, None, None, "prefix_id_candidate_exists"),
+            UploadResult(UploadState.PENDING_RECONCILIATION, FireshareMediaKind.VIDEO, "3" * 32, "op-3", 500, "unexpected_chunk_status"),
+        ]
+        out = io.StringIO()
+        with patch("cli.clipper.read_absent_correlation_snapshot", return_value=local), \
+             patch.object(sys.stdin, "isatty", return_value=True), \
+             patch("getpass.getpass", side_effect=["admin-user", "admin-pass", "tok-secret"]), \
+             patch.object(clipper.requests, "Session", return_value=session), \
+             patch("cli.clipper.upload_pending_occurrence", side_effect=results), \
+             redirect_stdout(out):
+            code = clipper.main([
+                "r1", "upload-batch", "--database", str(self.db), "--endpoint", ENDPOINT,
+                "--max-items", "5", "--interval-seconds", "0", "--live-upload", "--execute",
+            ])
+        self.assertEqual(code, 2)
+        summary = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual(summary, {
+            "accepted": 1,
+            "attempted": 3,
+            "default_video_private": True,
+            "no_metadata_candidate_total": 3,
+            "remaining": 0,
+            "result": "stopped",
+            "skipped_duplicate": 1,
+            "stage": "upload_batch",
+            "stopped_error_code": "unexpected_chunk_status",
+        })
+        for secret in ("admin-user", "admin-pass", "tok-secret", "clip_a.mp4", ENDPOINT):
+            self.assertNotIn(secret, out.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

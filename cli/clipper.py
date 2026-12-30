@@ -87,6 +87,9 @@ if __package__:
     from .core.fireshare_reconcile import (
         FireshareDetailsReader, reconcile_upload_operation,
     )
+    from .core.f2_organize import (
+        plan_organization_from_database, summarize_organize_plan,
+    )
     import requests
 else:
     from modules.metadata_extractor import extract_metadata
@@ -142,6 +145,9 @@ else:
     )
     from core.fireshare_reconcile import (
         FireshareDetailsReader, reconcile_upload_operation,
+    )
+    from core.f2_organize import (
+        plan_organization_from_database, summarize_organize_plan,
     )
     import requests
 
@@ -934,6 +940,34 @@ def _r1_main(argv: list[str]) -> int:
                               help="esegue il pilot; richiede --live-upload")
     upload_pilot.add_argument("--use-keychain", action="store_true",
                               help="legge credenziali e token da macOS Keychain (service: clipper.fireshare)")
+    upload_batch = commands.add_parser(
+        "upload-batch",
+        help="G5: upload sequenziale controllato dei no_metadata_candidate; dry-run senza --execute",
+    )
+    upload_batch.add_argument("--database", type=Path, required=True,
+                              help="database SQLite v7 esistente")
+    upload_batch.add_argument("--endpoint", required=True,
+                              help="origine HTTPS Fireshare, senza path")
+    upload_batch.add_argument("--max-items", type=int, default=5,
+                              help="massimo video da caricare in questa passata (1–50, default: 5)")
+    upload_batch.add_argument("--interval-seconds", type=float, default=2.0,
+                              help="pausa minima tra upload consecutivi in secondi (default: 2)")
+    upload_batch.add_argument("--timeout-seconds", type=float, default=30.0,
+                              help="timeout per richiesta/chunk, massimo 60 secondi (default: 30)")
+    upload_batch.add_argument("--live-upload", action="store_true",
+                              help="abilita esplicitamente upload token-branch sequenziale")
+    upload_batch.add_argument("--execute", action="store_true",
+                              help="esegue il batch; richiede --live-upload")
+    upload_batch.add_argument("--use-keychain", action="store_true",
+                              help="legge credenziali e token da macOS Keychain (service: clipper.fireshare)")
+    organize_plan = commands.add_parser(
+        "organize-plan",
+        help="F2: piano locale read-only di gioco/data/titolo dai filename; nessuna rete o modifica",
+    )
+    organize_plan.add_argument("--database", type=Path, required=True,
+                               help="database SQLite v7 esistente")
+    organize_plan.add_argument("--json", action="store_true", dest="as_json",
+                               help="stampa il piano completo in formato JSON")
     reconcile_correlate = commands.add_parser(
         "reconcile-correlate",
         help="correlazione metadata G2-A per i gruppi assenti; dry-run SQLite-only",
@@ -1814,6 +1848,204 @@ def _r1_main(argv: list[str]) -> int:
             finally:
                 session.close()
 
+        if args.command == "upload-batch":
+            if not (1 <= args.max_items <= 50):
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "invalid_max_items",
+                }, sort_keys=True))
+                return 2
+            if not (0.0 <= args.interval_seconds <= 60.0):
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "invalid_interval",
+                }, sort_keys=True))
+                return 2
+            if not (0 < args.timeout_seconds <= 60.0):
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "invalid_timeout",
+                }, sort_keys=True))
+                return 2
+            if args.execute and not args.live_upload:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "execute_requires_live_upload",
+                }, sort_keys=True))
+                return 2
+            local = read_absent_correlation_snapshot(
+                database_path=args.database, endpoint=args.endpoint,
+            )
+            if not args.execute:
+                print("G5 upload-batch preflight — SQLite v7 read-only; nessuna rete, credenziale o upload.")
+                print(f"Gruppi locali absent_at_check: {len(local)}; max_items={args.max_items}.")
+                print("Per eseguire il batch sequenziale (con verifica G4 fresca):")
+                print(f"  uv run clipper r1 upload-batch --database <DB> --endpoint <HTTPS> "
+                      f"--max-items {args.max_items} --use-keychain --live-upload --execute")
+                return 0
+            session = requests.Session()
+            try:
+                admin_client = FireshareAdminCatalogClient(
+                    args.endpoint, session=session, timeout=min(args.timeout_seconds, 10.0),
+                )
+            except CorrelationError as error:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments", "error_code": error.code,
+                }, sort_keys=True))
+                return 2
+            username = _read_keychain_secret("admin_username") if args.use_keychain else None
+            password = _read_keychain_secret("admin_password") if args.use_keychain else None
+            access_token = _read_keychain_secret("upload_token") if args.use_keychain else None
+            if username is None or password is None or access_token is None:
+                if not sys.stdin.isatty():
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication", "error_code": "tty_required",
+                    }, sort_keys=True))
+                    return 2
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        username = username or getpass.getpass("Fireshare admin username (input hidden): ")
+                        password = password or getpass.getpass("Fireshare admin password (input hidden): ")
+                        access_token = access_token or getpass.getpass("Fireshare upload access token (input hidden): ")
+                except Exception:
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication",
+                        "error_code": "credential_prompt_failed",
+                    }, sort_keys=True))
+                    return 2
+            if not username or not password or not access_token:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "authentication",
+                    "error_code": "credentials_required",
+                }, sort_keys=True))
+                return 2
+            token_session = requests.Session()
+            try:
+                with reconcile_batch_lock(args.database):
+                    admin_client.login(username, password)
+                    admin_client.verify_admin()
+                    default_private = admin_client.fetch_default_video_privacy()
+                    if default_private is not True:
+                        print(json.dumps({
+                            "result": "blocked", "stage": "privacy_check",
+                            "default_video_private": default_private,
+                            "error_code": "privacy_not_private",
+                        }, sort_keys=True))
+                        return 2
+                    remote = admin_client.fetch_catalog()
+                    report = correlate_absent_metadata(local, remote)
+                    candidates = sorted(
+                        (item for item in report.items if item.outcome == "no_metadata_candidate"),
+                        key=lambda item: item.local.content_sha256,
+                    )
+                    proof = PrivateDefaultProof(
+                        endpoint=admin_client._endpoint,
+                        provenance="effective_instance_config_readback",
+                        reference=f"admin-config:{datetime.now(timezone.utc).isoformat()}",
+                        effective_private_default=True,
+                    )
+                    adapter = FireshareRemoteAdapter(
+                        args.endpoint, access_token=access_token,
+                        session=token_session,
+                        timeout=min(args.timeout_seconds, 10.0),
+                    )
+                    accepted = 0
+                    skipped_duplicate = 0
+                    attempted = 0
+                    stopped_error_code = None
+                    batch_slice = candidates[:args.max_items]
+                    for idx, item in enumerate(batch_slice):
+                        if idx > 0 and args.interval_seconds > 0:
+                            time.sleep(args.interval_seconds)
+                        attempted += 1
+                        chosen = item.local
+                        upload_result = upload_pending_occurrence(
+                            volume_id=chosen.volume_id,
+                            relative_path=chosen.relative_path,
+                            media_kind=FireshareMediaKind.VIDEO,
+                            endpoint=args.endpoint,
+                            access_token=access_token,
+                            adapter=adapter,
+                            session=token_session,
+                            private_default_proof=proof,
+                            database_path=args.database,
+                            timeout=args.timeout_seconds,
+                        )
+                        if upload_result.state is UploadState.ACCEPTED_NOT_INDEXED:
+                            accepted += 1
+                            print(
+                                f"[{attempted}/{len(batch_slice)}] accepted (HTTP {upload_result.http_status})",
+                                flush=True,
+                            )
+                        elif upload_result.state is UploadState.DUPLICATE_CANDIDATE:
+                            skipped_duplicate += 1
+                            print(
+                                f"[{attempted}/{len(batch_slice)}] skipped_duplicate_candidate",
+                                flush=True,
+                            )
+                        else:
+                            stopped_error_code = upload_result.error_code or upload_result.state.value
+                            print(
+                                f"[{attempted}/{len(batch_slice)}] stopped ({stopped_error_code})",
+                                flush=True,
+                            )
+                            break
+                    remaining = max(0, len(candidates) - attempted)
+                    print(json.dumps({
+                        "result": "complete" if stopped_error_code is None else "stopped",
+                        "stage": "upload_batch",
+                        "default_video_private": True,
+                        "no_metadata_candidate_total": len(candidates),
+                        "attempted": attempted,
+                        "accepted": accepted,
+                        "skipped_duplicate": skipped_duplicate,
+                        "remaining": remaining,
+                        "stopped_error_code": stopped_error_code,
+                    }, sort_keys=True))
+                    return 0 if stopped_error_code is None else 2
+            except CorrelationError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "upload_batch",
+                    "error_code": error.code,
+                }, sort_keys=True))
+                return 2
+            except ReconcileBatchError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "lock",
+                    "error_code": error.code,
+                }, sort_keys=True))
+                return 2
+            finally:
+                token_session.close()
+                session.close()
+
+        if args.command == "organize-plan":
+            proposals = plan_organization_from_database(args.database)
+            summary = summarize_organize_plan(proposals)
+            if args.as_json:
+                print(json.dumps({
+                    "summary": summary.to_dict(),
+                    "items": [item.to_dict() for item in proposals],
+                }, indent=2, sort_keys=True))
+                return 0
+            print("F2 organize-plan — sola lettura SQLite; nessuna rete o modifica.")
+            print(
+                f"Gruppi video: {summary.total_groups}; "
+                f"classificati da filename: {summary.classified_by_filename}; "
+                f"unknown (vision/review): {summary.unknown_game}; "
+                f"con data stimata: {summary.with_date}."
+            )
+            if summary.games:
+                print("Top giochi:")
+                for name, count in summary.games[:15]:
+                    print(f"  - {name}: {count}")
+            return 0
+
         if args.command == "reconcile-correlate":
             (
                 probe_local_mode, probe_local_start, probe_local_item_count,
@@ -2321,11 +2553,11 @@ def _r1_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) >= 2 and argv[0] == "r1" and argv[1] in {"config", "status", "duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "privacy-check", "upload-pilot", "reconcile-correlate", "reconcile-batch", "reconcile-session", "migrate-v7", "remote-probe", "remote-unique-probe", "remote-positive-control", "plan", "run", "--help", "-h"}:
+    if len(argv) >= 2 and argv[0] == "r1" and argv[1] in {"config", "status", "duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "privacy-check", "upload-pilot", "upload-batch", "organize-plan", "reconcile-correlate", "reconcile-batch", "reconcile-session", "migrate-v7", "remote-probe", "remote-unique-probe", "remote-positive-control", "plan", "run", "--help", "-h"}:
         return _r1_main(argv[1:])
     parser = argparse.ArgumentParser(
         description="Clipper — Game Clip Organizer",
-        epilog="Inventario locale R1: clipper r1 {config,status,duplicates,reconcile-status,reconcile-progress,reconcile-audit,privacy-check,upload-pilot,reconcile-correlate,reconcile-batch,reconcile-session,migrate-v7,remote-probe,remote-unique-probe,remote-positive-control,plan,run} --help",
+        epilog="Inventario locale R1: clipper r1 {config,status,duplicates,reconcile-status,reconcile-progress,reconcile-audit,privacy-check,upload-pilot,upload-batch,organize-plan,reconcile-correlate,reconcile-batch,reconcile-session,migrate-v7,remote-probe,remote-unique-probe,remote-positive-control,plan,run} --help",
     )
     parser.add_argument("files", nargs="*", type=Path, metavar="FILE",
                         help="File specifici da processare (solo nome, cercati nell'inbox)")
