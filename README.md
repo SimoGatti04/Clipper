@@ -89,7 +89,8 @@ clipper r1 reconcile-correlate --database /percorso/inventory.sqlite3 --endpoint
 clipper r1 reconcile-batch --database /percorso/inventory.sqlite3 --endpoint https://example.invalid
 clipper r1 reconcile-session --database /percorso/inventory.sqlite3 --endpoint https://example.invalid
 
-# Sonde singole esplicite (GET-only)
+# Sonde singole esplicite (read-only)
+clipper r1 privacy-check --endpoint https://example.invalid --live-read-only --execute
 clipper r1 remote-probe --help
 clipper r1 remote-unique-probe --help
 ```

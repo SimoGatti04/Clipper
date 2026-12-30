@@ -702,6 +702,34 @@ class FireshareAdminCatalogClient:
             result.append(parsed[1])
         return tuple(result)
 
+    def fetch_default_video_privacy(self) -> bool:
+        """Read only app_config.video_defaults.private from GET /api/admin/config.
+
+        Never returns or exposes any other settings or secrets from the response.
+        """
+        try:
+            response = self._session.get(
+                f"{self._endpoint}/api/admin/config",
+                timeout=self._timeout, verify=True, allow_redirects=False,
+            )
+        except Exception:
+            raise CorrelationError("config_transport_error") from None
+        if response.status_code != 200:
+            raise CorrelationError(_http_error_code(response.status_code, auth=True))
+        body = _response_json(response, "config_invalid_json")
+        if not isinstance(body, dict):
+            raise CorrelationError("privacy_config_invalid_schema")
+        app_config = body.get("app_config")
+        if not isinstance(app_config, dict):
+            raise CorrelationError("privacy_config_invalid_schema")
+        video_defaults = app_config.get("video_defaults")
+        if not isinstance(video_defaults, dict):
+            raise CorrelationError("privacy_config_invalid_schema")
+        private = video_defaults.get("private")
+        if not isinstance(private, bool):
+            raise CorrelationError("privacy_config_invalid_schema")
+        return private
+
 def _response_json(response: Any, invalid_code: str) -> Any:
     content = getattr(response, "content", None)
     if isinstance(content, (bytes, bytearray)):

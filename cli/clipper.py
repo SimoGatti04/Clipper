@@ -21,11 +21,12 @@ import json
 import logging
 import re
 import shutil
+import subprocess
 import sys
 import time
 import warnings
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -79,6 +80,13 @@ if __package__:
         run_reconcile_batch, run_reconcile_session,
         validate_reconcile_batch_options, validate_reconcile_session_options,
     )
+    from .core.fireshare_remote import FireshareMediaKind, FireshareRemoteAdapter
+    from .core.fireshare_upload import (
+        PrivateDefaultProof, UploadState, upload_pending_occurrence,
+    )
+    from .core.fireshare_reconcile import (
+        FireshareDetailsReader, reconcile_upload_operation,
+    )
     import requests
 else:
     from modules.metadata_extractor import extract_metadata
@@ -127,6 +135,13 @@ else:
         read_reconcile_session_preflight, reconcile_batch_lock,
         run_reconcile_batch, run_reconcile_session,
         validate_reconcile_batch_options, validate_reconcile_session_options,
+    )
+    from core.fireshare_remote import FireshareMediaKind, FireshareRemoteAdapter
+    from core.fireshare_upload import (
+        PrivateDefaultProof, UploadState, upload_pending_occurrence,
+    )
+    from core.fireshare_reconcile import (
+        FireshareDetailsReader, reconcile_upload_operation,
     )
     import requests
 
@@ -707,9 +722,24 @@ def _positive_limit(value: str) -> int:
     return parsed
 
 
-_G2B_BATCH_MAX_ITEMS = 5
+_G2B_BATCH_MAX_ITEMS = 50
 _G2B_BATCH_DEFAULT_ITEMS = 3
-_G2B_BATCH_MAX_RUNTIME_SECONDS = 180.0
+_G2B_BATCH_MAX_RUNTIME_SECONDS = 600.0
+_KEYCHAIN_SERVICE = "clipper.fireshare"
+
+
+def _read_keychain_secret(account: str) -> str | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        completed = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", _KEYCHAIN_SERVICE, "-a", account, "-w"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    value = completed.stdout.strip()
+    return value or None
 
 
 class _LocalProbeBatchFailure(Exception):
@@ -871,6 +901,39 @@ def _r1_main(argv: list[str]) -> int:
                                  help="database SQLite v7 esistente")
     reconcile_audit.add_argument("--endpoint", required=True,
                                  help="origine HTTPS Fireshare usata per filtrare il journal")
+    privacy_check = commands.add_parser(
+        "privacy-check",
+        help="G4: verifica read-only di app_config.video_defaults.private via GET /api/admin/config",
+    )
+    privacy_check.add_argument("--endpoint", required=True,
+                               help="origine HTTPS Fireshare, senza path")
+    privacy_check.add_argument("--timeout-seconds", type=float, default=10.0,
+                               help="timeout HTTP, massimo 10 secondi")
+    privacy_check.add_argument("--live-read-only", action="store_true", required=True,
+                               help="abilita POST /api/login (solo sessione), GET /api/loggedin "
+                                    "e GET /api/admin/config; nessuna modifica")
+    privacy_check.add_argument("--execute", action="store_true", required=True,
+                               help="esegue il controllo live; richiede --live-read-only")
+    privacy_check.add_argument("--use-keychain", action="store_true",
+                               help="legge credenziali admin da macOS Keychain (service: clipper.fireshare)")
+    upload_pilot = commands.add_parser(
+        "upload-pilot",
+        help="G5: upload controllato di 1 clip no_metadata_candidate; dry-run senza --execute",
+    )
+    upload_pilot.add_argument("--database", type=Path, required=True,
+                              help="database SQLite v7 esistente")
+    upload_pilot.add_argument("--endpoint", required=True,
+                              help="origine HTTPS Fireshare, senza path")
+    upload_pilot.add_argument("--candidate-index", type=int, default=0,
+                              help="indice 0-based nella lista ordinata no_metadata_candidate (default: 0)")
+    upload_pilot.add_argument("--timeout-seconds", type=float, default=20.0,
+                              help="timeout per richiesta/chunk, massimo 60 secondi (default: 20)")
+    upload_pilot.add_argument("--live-upload", action="store_true",
+                              help="abilita esplicitamente upload token-branch di 1 clip")
+    upload_pilot.add_argument("--execute", action="store_true",
+                              help="esegue il pilot; richiede --live-upload")
+    upload_pilot.add_argument("--use-keychain", action="store_true",
+                              help="legge credenziali e token da macOS Keychain (service: clipper.fireshare)")
     reconcile_correlate = commands.add_parser(
         "reconcile-correlate",
         help="correlazione metadata G2-A per i gruppi assenti; dry-run SQLite-only",
@@ -898,8 +961,12 @@ def _r1_main(argv: list[str]) -> int:
     )
     reconcile_correlate.add_argument(
         "--probe-local-max-items", type=int, default=None, metavar="K",
-        help="batch locale: massimo 5 item consecutivi, default 3 se "
+        help="batch locale: massimo 50 item consecutivi, default 3 se "
              "--probe-local-start-index e' presente",
+    )
+    reconcile_correlate.add_argument(
+        "--use-keychain", action="store_true",
+        help="legge credenziali admin da macOS Keychain (service: clipper.fireshare)",
     )
     reconcile_correlate.add_argument(
         "--allow-local-media-read", action="store_true",
@@ -1499,6 +1566,254 @@ def _r1_main(argv: list[str]) -> int:
             print("Conteggi preservati: " + ", ".join(f"{name}={count}" for name, count in result.preserved_counts))
             return 0
 
+        if args.command == "privacy-check":
+            try:
+                validate_catalog_timeout(args.timeout_seconds)
+            except CorrelationError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": error.code, "default_video_private": None,
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            session = requests.Session()
+            try:
+                client = FireshareAdminCatalogClient(
+                    args.endpoint, session=session, timeout=args.timeout_seconds,
+                )
+            except CorrelationError as error:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": error.code, "default_video_private": None,
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            username = _read_keychain_secret("admin_username") if args.use_keychain else None
+            password = _read_keychain_secret("admin_password") if args.use_keychain else None
+            if username is None or password is None:
+                if not sys.stdin.isatty():
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication",
+                        "error_code": "tty_required", "default_video_private": None,
+                        "upload_authorized": False,
+                    }, sort_keys=True))
+                    return 2
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        username = username or getpass.getpass("Fireshare admin username (input hidden): ")
+                        password = password or getpass.getpass("Fireshare admin password (input hidden): ")
+                except Exception:
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication",
+                        "error_code": "credential_prompt_failed", "default_video_private": None,
+                        "upload_authorized": False,
+                    }, sort_keys=True))
+                    return 2
+            if not username or not password:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "authentication",
+                    "error_code": "credentials_required", "default_video_private": None,
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            try:
+                client.login(username, password)
+                client.verify_admin()
+                default_private = client.fetch_default_video_privacy()
+            except CorrelationError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "privacy_check",
+                    "error_code": error.code, "default_video_private": None,
+                    "upload_authorized": False,
+                }, sort_keys=True))
+                return 2
+            finally:
+                session.close()
+            print(json.dumps({
+                "result": "ok", "stage": "privacy_check",
+                "default_video_private": default_private,
+                "endpoint_checked": True,
+                "upload_authorized": False,
+            }, sort_keys=True))
+            return 0
+
+        if args.command == "upload-pilot":
+            if args.candidate_index < 0:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "invalid_candidate_index",
+                }, sort_keys=True))
+                return 2
+            if not (0 < args.timeout_seconds <= 60.0):
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "invalid_timeout",
+                }, sort_keys=True))
+                return 2
+            if args.execute and not args.live_upload:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments",
+                    "error_code": "execute_requires_live_upload",
+                }, sort_keys=True))
+                return 2
+            local = read_absent_correlation_snapshot(
+                database_path=args.database, endpoint=args.endpoint,
+            )
+            if not args.execute:
+                print("G5 upload-pilot preflight — SQLite v7 read-only; nessuna rete, credenziale o upload.")
+                print(f"Gruppi locali absent_at_check: {len(local)}.")
+                print("Per eseguire 1 solo upload controllato (con verifica G4 fresca e readback):")
+                print(f"  uv run clipper r1 upload-pilot --database <DB> --endpoint <HTTPS> "
+                      f"--candidate-index {args.candidate_index} --live-upload --execute")
+                return 0
+            session = requests.Session()
+            try:
+                admin_client = FireshareAdminCatalogClient(
+                    args.endpoint, session=session, timeout=min(args.timeout_seconds, 10.0),
+                )
+            except CorrelationError as error:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "arguments", "error_code": error.code,
+                }, sort_keys=True))
+                return 2
+            username = _read_keychain_secret("admin_username") if args.use_keychain else None
+            password = _read_keychain_secret("admin_password") if args.use_keychain else None
+            access_token = _read_keychain_secret("upload_token") if args.use_keychain else None
+            if username is None or password is None or access_token is None:
+                if not sys.stdin.isatty():
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication", "error_code": "tty_required",
+                    }, sort_keys=True))
+                    return 2
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        username = username or getpass.getpass("Fireshare admin username (input hidden): ")
+                        password = password or getpass.getpass("Fireshare admin password (input hidden): ")
+                        access_token = access_token or getpass.getpass("Fireshare upload access token (input hidden): ")
+                except Exception:
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication",
+                        "error_code": "credential_prompt_failed",
+                    }, sort_keys=True))
+                    return 2
+            if not username or not password or not access_token:
+                session.close()
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "authentication",
+                    "error_code": "credentials_required",
+                }, sort_keys=True))
+                return 2
+            try:
+                with reconcile_batch_lock(args.database):
+                    admin_client.login(username, password)
+                    admin_client.verify_admin()
+                    default_private = admin_client.fetch_default_video_privacy()
+                    if default_private is not True:
+                        print(json.dumps({
+                            "result": "blocked", "stage": "privacy_check",
+                            "default_video_private": default_private,
+                            "error_code": "privacy_not_private",
+                        }, sort_keys=True))
+                        return 2
+                    remote = admin_client.fetch_catalog()
+                    report = correlate_absent_metadata(local, remote)
+                    candidates = sorted(
+                        (item for item in report.items if item.outcome == "no_metadata_candidate"),
+                        key=lambda item: item.local.content_sha256,
+                    )
+                    if args.candidate_index >= len(candidates):
+                        print(json.dumps({
+                            "result": "indeterminate", "stage": "selection",
+                            "error_code": "candidate_index_out_of_range",
+                            "no_metadata_candidate_total": len(candidates),
+                        }, sort_keys=True))
+                        return 2
+                    chosen = candidates[args.candidate_index].local
+                    proof = PrivateDefaultProof(
+                        endpoint=admin_client._endpoint,
+                        provenance="effective_instance_config_readback",
+                        reference=f"admin-config:{datetime.now(timezone.utc).isoformat()}",
+                        effective_private_default=True,
+                    )
+                    token_session = requests.Session()
+                    try:
+                        adapter = FireshareRemoteAdapter(
+                            args.endpoint, access_token=access_token,
+                            session=token_session,
+                            timeout=min(args.timeout_seconds, 10.0),
+                        )
+                        upload_result = upload_pending_occurrence(
+                            volume_id=chosen.volume_id,
+                            relative_path=chosen.relative_path,
+                            media_kind=FireshareMediaKind.VIDEO,
+                            endpoint=args.endpoint,
+                            access_token=access_token,
+                            adapter=adapter,
+                            session=token_session,
+                            private_default_proof=proof,
+                            database_path=args.database,
+                            timeout=args.timeout_seconds,
+                        )
+                    finally:
+                        token_session.close()
+                    if upload_result.state is not UploadState.ACCEPTED_NOT_INDEXED or not upload_result.operation_id:
+                        print(json.dumps({
+                            "result": "stopped", "stage": "upload",
+                            "candidate_index": args.candidate_index,
+                            "no_metadata_candidate_total": len(candidates),
+                            "default_video_private": True,
+                            "upload_state": upload_result.state.value,
+                            "http_status": upload_result.http_status,
+                            "error_code": upload_result.error_code,
+                            "operation_recorded": upload_result.operation_id is not None,
+                        }, sort_keys=True))
+                        return 2
+                    reader = FireshareDetailsReader(
+                        args.endpoint, session=session, timeout=min(args.timeout_seconds, 10.0),
+                    )
+                    recon = reconcile_upload_operation(
+                        database_path=args.database,
+                        operation_id=upload_result.operation_id,
+                        reader=reader,
+                    )
+                    print(json.dumps({
+                        "result": "ok", "stage": "upload_pilot",
+                        "candidate_index": args.candidate_index,
+                        "no_metadata_candidate_total": len(candidates),
+                        "default_video_private": True,
+                        "upload_state": upload_result.state.value,
+                        "http_status": upload_result.http_status,
+                        "readback_state": recon.details.state.value,
+                        "available": recon.details.available,
+                        "private": recon.details.private,
+                        "observation_saved": recon.observation_saved,
+                        "error_code": recon.details.error_code,
+                    }, sort_keys=True))
+                    return 0
+            except CorrelationError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "upload_pilot",
+                    "error_code": error.code,
+                }, sort_keys=True))
+                return 2
+            except ReconcileBatchError as error:
+                print(json.dumps({
+                    "result": "indeterminate", "stage": "lock",
+                    "error_code": error.code,
+                }, sort_keys=True))
+                return 2
+            finally:
+                session.close()
+
         if args.command == "reconcile-correlate":
             (
                 probe_local_mode, probe_local_start, probe_local_item_count,
@@ -1571,25 +1886,28 @@ def _r1_main(argv: list[str]) -> int:
                     "upload_authorized": False,
                 }, sort_keys=True))
                 return 2
-            if not sys.stdin.isatty():
-                session.close()
-                print(json.dumps({
-                    "result": "indeterminate", "stage": "authentication",
-                    "error_code": "tty_required", "upload_authorized": False,
-                }, sort_keys=True))
-                return 2
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", getpass.GetPassWarning)
-                    username = getpass.getpass("Fireshare admin username (input hidden): ")
-                    password = getpass.getpass("Fireshare admin password (input hidden): ")
-            except Exception:
-                session.close()
-                print(json.dumps({
-                    "result": "indeterminate", "stage": "authentication",
-                    "error_code": "credential_prompt_failed", "upload_authorized": False,
-                }, sort_keys=True))
-                return 2
+            username = _read_keychain_secret("admin_username") if args.use_keychain else None
+            password = _read_keychain_secret("admin_password") if args.use_keychain else None
+            if username is None or password is None:
+                if not sys.stdin.isatty():
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication",
+                        "error_code": "tty_required", "upload_authorized": False,
+                    }, sort_keys=True))
+                    return 2
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", getpass.GetPassWarning)
+                        username = username or getpass.getpass("Fireshare admin username (input hidden): ")
+                        password = password or getpass.getpass("Fireshare admin password (input hidden): ")
+                except Exception:
+                    session.close()
+                    print(json.dumps({
+                        "result": "indeterminate", "stage": "authentication",
+                        "error_code": "credential_prompt_failed", "upload_authorized": False,
+                    }, sort_keys=True))
+                    return 2
             if not username or not password:
                 session.close()
                 print(json.dumps({
@@ -2003,11 +2321,11 @@ def _r1_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) >= 2 and argv[0] == "r1" and argv[1] in {"config", "status", "duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "reconcile-correlate", "reconcile-batch", "reconcile-session", "migrate-v7", "remote-probe", "remote-unique-probe", "remote-positive-control", "plan", "run", "--help", "-h"}:
+    if len(argv) >= 2 and argv[0] == "r1" and argv[1] in {"config", "status", "duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "privacy-check", "upload-pilot", "reconcile-correlate", "reconcile-batch", "reconcile-session", "migrate-v7", "remote-probe", "remote-unique-probe", "remote-positive-control", "plan", "run", "--help", "-h"}:
         return _r1_main(argv[1:])
     parser = argparse.ArgumentParser(
         description="Clipper — Game Clip Organizer",
-        epilog="Inventario locale R1: clipper r1 {config,status,duplicates,reconcile-status,reconcile-progress,reconcile-audit,reconcile-correlate,reconcile-batch,reconcile-session,migrate-v7,remote-probe,remote-unique-probe,remote-positive-control,plan,run} --help",
+        epilog="Inventario locale R1: clipper r1 {config,status,duplicates,reconcile-status,reconcile-progress,reconcile-audit,privacy-check,upload-pilot,reconcile-correlate,reconcile-batch,reconcile-session,migrate-v7,remote-probe,remote-unique-probe,remote-positive-control,plan,run} --help",
     )
     parser.add_argument("files", nargs="*", type=Path, metavar="FILE",
                         help="File specifici da processare (solo nome, cercati nell'inbox)")

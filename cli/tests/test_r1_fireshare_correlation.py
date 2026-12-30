@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import sqlite3
 import sys
 import tempfile
@@ -868,7 +869,7 @@ class CorrelationTests(unittest.TestCase):
             (["--probe-local-start-index", "0", "--probe-local-max-items", "0",
               "--allow-local-media-read", "--live-read-only", "--execute"],
              "invalid_probe_local_max_items"),
-            (["--probe-local-start-index", "0", "--probe-local-max-items", "6",
+            (["--probe-local-start-index", "0", "--probe-local-max-items", "51",
               "--allow-local-media-read", "--live-read-only", "--execute"],
              "invalid_probe_local_max_items"),
             (["--probe-local-start-index", "-1", "--allow-local-media-read",
@@ -1065,7 +1066,7 @@ class CorrelationTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with patch("cli.clipper.requests.Session", return_value=session), \
              patch("cli.clipper.getpass.getpass", side_effect=["synthetic-user", "synthetic-password"]), \
-             patch("cli.clipper.time.monotonic", side_effect=[0.0, 180.0]), \
+             patch("cli.clipper.time.monotonic", side_effect=[0.0, 600.0]), \
              patch("cli.clipper.read_verified_local_video_metadata",
                    side_effect=AssertionError("local media must not be read")), \
              patch.object(sys.stdin, "isatty", return_value=True), \
@@ -1109,6 +1110,87 @@ class CorrelationTests(unittest.TestCase):
             "updated_at": None,
             "info": info,
         }
+
+    def test_fetch_default_video_privacy_extracts_strict_boolean(self):
+        for expected in (True, False):
+            session = FakeSession([
+                FakeResponse(200, {
+                    "app_config": {
+                        "video_defaults": {"private": expected},
+                        "api_key": "DO-NOT-LEAK-SECRET",
+                    },
+                    "steamgriddb_api_key": "DO-NOT-LEAK-OTHER",
+                }),
+            ])
+            client = FireshareAdminCatalogClient(ENDPOINT, session=session)
+            self.assertIs(client.fetch_default_video_privacy(), expected)
+            self.assertEqual(session.calls[0][0], "GET")
+            self.assertTrue(session.calls[0][1].endswith("/api/admin/config"))
+            self.assertIs(session.calls[0][2]["allow_redirects"], False)
+            self.assertIs(session.calls[0][2]["verify"], True)
+
+    def test_fetch_default_video_privacy_rejects_invalid_schema_and_auth(self):
+        bad_bodies = [
+            {},
+            {"app_config": None},
+            {"app_config": {"video_defaults": {}}},
+            {"app_config": {"video_defaults": {"private": "true"}}},
+            {"app_config": {"video_defaults": {"private": 1}}},
+        ]
+        for body in bad_bodies:
+            client = FireshareAdminCatalogClient(ENDPOINT, session=FakeSession([FakeResponse(200, body)]))
+            with self.assertRaises(CorrelationError) as ctx:
+                client.fetch_default_video_privacy()
+            self.assertEqual(ctx.exception.code, "privacy_config_invalid_schema")
+
+        auth_client = FireshareAdminCatalogClient(ENDPOINT, session=FakeSession([FakeResponse(403, {})]))
+        with self.assertRaises(CorrelationError) as ctx:
+            auth_client.fetch_default_video_privacy()
+        self.assertEqual(ctx.exception.code, "auth_or_permission_denied")
+
+    def test_cli_privacy_check_sanitizes_output_and_requires_tty(self):
+        out = io.StringIO()
+        with patch("sys.stdin", io.StringIO("")), \
+             patch("getpass.getpass", side_effect=AssertionError("prompt should not run")), \
+             redirect_stdout(out):
+            code = clipper.main([
+                "r1", "privacy-check", "--endpoint", ENDPOINT,
+                "--live-read-only", "--execute",
+            ])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["error_code"], "tty_required")
+
+        session = FakeSession([
+            FakeResponse(200, {}),
+            FakeResponse(200, {"authenticated": True, "admin": True, "permissions": []}),
+            FakeResponse(200, {
+                "app_config": {
+                    "video_defaults": {"private": True},
+                    "secret_token": "SUPER-SECRET-TOKEN",
+                },
+            }),
+        ])
+        out = io.StringIO()
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+             patch("getpass.getpass", side_effect=["synthetic-user", "synthetic-password"]), \
+             patch.object(clipper.requests, "Session", return_value=session), \
+             redirect_stdout(out):
+            code = clipper.main([
+                "r1", "privacy-check", "--endpoint", ENDPOINT,
+                "--live-read-only", "--execute",
+            ])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload, {
+            "default_video_private": True,
+            "endpoint_checked": True,
+            "result": "ok",
+            "stage": "privacy_check",
+            "upload_authorized": False,
+        })
+        rendered = out.getvalue()
+        for forbidden in ("SUPER-SECRET-TOKEN", "synthetic-user", "synthetic-password", ENDPOINT):
+            self.assertNotIn(forbidden, rendered)
 
 if __name__ == "__main__":
     unittest.main()

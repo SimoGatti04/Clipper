@@ -23,11 +23,11 @@ Evidenze **owner-reported** sul database reale SQLite v7 (`inventory.sqlite3`, b
 | --- | --- | --- |
 | **G0 — Audit offline** | **PASS** | 392/392 video, 305/87/0, ripartizione MOV/MP4 confermata. |
 | **G1 — Capability server** | **PASS** | `m4v,mov,mp4,webm` confermati GET token-only. |
-| **G2-A — Correlazione metadati** | **PASS** | Catalogo 357 record (completezza non verificata); su 87 assenti: **42 `possible_metadata_match`, 7 `ambiguous`, 38 `no_metadata_candidate`**. |
-| **G2-B — Confronto metadati locali** | **IN CORSO (4/49)** | Indice 0 e batch indici 1–3 PASS (`metadata_consistent`); **45/49** gruppi ancora da confrontare. |
+| **G2-A — Correlazione metadati** | **PASS** | Catalogo 358 record (+1 dal pilot G5; completezza non verificata); su 87 assenti: **43 `possible_metadata_match`, 7 `ambiguous`, 37 `no_metadata_candidate`**. |
+| **G2-B — Confronto metadati locali** | **PASS (49/49)** | Indici `0–3` (4/4) e batch `4–48` (45/45 `succeeded`, `--use-keychain`, 2026-12-30). Nel batch 4–48: **38 `metadata_consistent`, 1 `metadata_unknown`, 6 `metadata_not_compared`**, 0 conflitti; totale **42/49 `metadata_consistent`**. |
 | **G3 — Prontezza upload negativi** | **NOT RUN** | Rivalidazione locale e fresh lookup immediato prima di eventuali POST. |
-| **G4 — Privacy tecnica** | **OPEN** | UI mostra Default Media Privacy = Private; manca readback tecnico `app_config.video_defaults.private` via `GET /api/admin/config`. |
-| **G5 — Import controllato** | **NON AUTORIZZATO** | Upload token-branch live non ancora eseguito; privacy-gate intenzionalmente bloccante finché G4 non è verificato. |
+| **G4 — Privacy tecnica** | **PASS (default)** | `r1 privacy-check` live owner-reported (2026-12-30): `app_config.video_defaults.private=true`. Readback privacy sul singolo media resta parte del pilot G5. |
+| **G5 — Import controllato** | **PILOT PASS (1/38)** | Primo upload reale `r1 upload-pilot` (`candidate_index=0`, 2026-12-30): G4 fresco `true`, HTTP `201` (`accepted_not_indexed`), readback successivo **`available=true`, `private=true`, `state=private_verified_candidate`, `observation_saved=true`**. Rebase `st_dev` eseguito con Volume UUID invariato (`41/41` e `806/806 unchanged`). |
 
 I dettagli completi dei gate sono in [F1-POST-RECONCILIATION-GATES.md](operations/F1-POST-RECONCILIATION-GATES.md).
 
