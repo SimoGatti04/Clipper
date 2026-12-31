@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -221,3 +222,91 @@ def summarize_organize_plan(proposals: tuple[OrganizeProposal, ...] | list[Organ
         with_date=with_date,
         games=ranked,
     )
+
+
+def group_key_for_path(relative_path: str, *, depth: int = 2) -> str:
+    """Generic parent-folder grouping key with zero hardcoded folder names."""
+    parts = Path(relative_path).parent.parts
+    if not parts or parts == (".",):
+        return "<root>"
+    return "/".join(parts[: max(1, depth)])
+
+
+def group_unknown_by_folder(
+    proposals: tuple[OrganizeProposal, ...] | list[OrganizeProposal],
+    *,
+    depth: int = 2,
+) -> tuple[tuple[str, tuple[OrganizeProposal, ...]], ...]:
+    """Group ``needs_review`` proposals by generic parent folder, largest first."""
+    buckets: dict[str, list[OrganizeProposal]] = defaultdict(list)
+    for item in proposals:
+        if item.needs_review:
+            buckets[group_key_for_path(item.relative_path, depth=depth)].append(item)
+    return tuple(
+        sorted(
+            ((folder, tuple(items)) for folder, items in buckets.items()),
+            key=lambda pair: (-len(pair[1]), pair[0].lower()),
+        )
+    )
+
+
+def init_classifications_schema(database_path: str | Path) -> None:
+    db_path = Path(database_path).expanduser().resolve()
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS f2_classifications ("
+            "content_sha256 TEXT PRIMARY KEY, "
+            "game TEXT NOT NULL, "
+            "source TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL"
+            ")"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def save_classifications(
+    database_path: str | Path,
+    entries: list[tuple[str, str, str]],
+) -> int:
+    """Persist (content_sha256, game, source) rows in ``f2_classifications``."""
+    if not entries:
+        return 0
+    init_classifications_schema(database_path)
+    now = datetime.now(timezone.utc).isoformat()
+    db_path = Path(database_path).expanduser().resolve()
+    con = sqlite3.connect(db_path)
+    try:
+        con.executemany(
+            "INSERT INTO f2_classifications (content_sha256, game, source, updated_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(content_sha256) DO UPDATE SET "
+            "game = excluded.game, source = excluded.source, updated_at = excluded.updated_at",
+            [(sha, game.strip(), source, now) for sha, game, source in entries if game.strip()],
+        )
+        con.commit()
+    finally:
+        con.close()
+    return len(entries)
+
+
+def load_classifications(database_path: str | Path) -> dict[str, tuple[str, str]]:
+    """Return {content_sha256: (game, source)} from ``f2_classifications``."""
+    db_path = Path(database_path).expanduser().resolve()
+    if not db_path.is_file():
+        return {}
+    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        has_table = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='f2_classifications'"
+        ).fetchone()
+        if not has_table:
+            return {}
+        rows = con.execute(
+            "SELECT content_sha256, game, source FROM f2_classifications"
+        ).fetchall()
+    finally:
+        con.close()
+    return {row[0]: (row[1], row[2]) for row in rows}

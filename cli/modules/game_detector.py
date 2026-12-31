@@ -305,7 +305,7 @@ def _parse_vision_game_response(text: str) -> tuple[str | None, str]:
 
 
 def _detect_game_openai_compatible(
-    sample: list[Path], vision_cfg: dict, max_side: int,
+    sample: list[Path], vision_cfg: dict, max_side: int, *, path_hint: str | None = None,
 ) -> tuple[str | None, str]:
     """Call any OpenAI-compatible /chat/completions endpoint (MLX, LM Studio, Ollama /v1, cloud)."""
     base_url = str(vision_cfg.get("base_url", "")).strip()
@@ -316,7 +316,11 @@ def _detect_game_openai_compatible(
     api_key = str(vision_cfg.get("api_key", "")).strip()
     enable_thinking = bool(vision_cfg.get("enable_thinking", False))
 
-    content: list[dict] = [{"type": "text", "text": _JSON_VISION_PROMPT}]
+    prompt_text = _JSON_VISION_PROMPT
+    if path_hint and path_hint.strip():
+        prompt_text += f'\nFolder/path hint (secondary context only — verify visually): "{path_hint.strip()}".'
+
+    content: list[dict] = [{"type": "text", "text": prompt_text}]
     for frame in sample:
         b64 = _to_base64(frame, max_side)
         content.append({
@@ -349,7 +353,13 @@ def _detect_game_openai_compatible(
         return None, "low"
 
 
-def detect_game(frame_paths: list[Path], config: dict, keep_loaded: bool = True) -> str | None:
+def detect_game(
+    frame_paths: list[Path],
+    config: dict,
+    keep_loaded: bool = True,
+    *,
+    path_hint: str | None = None,
+) -> str | None:
     """
     Identifica il gioco da 1-3 frame campionati (primo, centrale, ultimo).
     Supporta endpoint OpenAI-compatible (es. MLX, LM Studio, Ollama /v1, cloud)
@@ -374,7 +384,9 @@ def detect_game(frame_paths: list[Path], config: dict, keep_loaded: bool = True)
 
     candidate: str | None = None
     if use_openai:
-        candidate, confidence = _detect_game_openai_compatible(sample, vision_cfg, max_side)
+        candidate, confidence = _detect_game_openai_compatible(
+            sample, vision_cfg, max_side, path_hint=path_hint,
+        )
         logger.debug("Vision OpenAI-compatible → %r (confidence=%s)", candidate, confidence)
     else:
         base_url = config["ollama"]["base_url"]

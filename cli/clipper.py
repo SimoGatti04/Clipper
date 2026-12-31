@@ -88,7 +88,9 @@ if __package__:
         FireshareDetailsReader, reconcile_upload_operation,
     )
     from .core.f2_organize import (
-        plan_organization_from_database, summarize_organize_plan,
+        group_unknown_by_folder, load_classifications,
+        plan_organization_from_database, save_classifications,
+        summarize_organize_plan,
     )
     import requests
 else:
@@ -147,7 +149,9 @@ else:
         FireshareDetailsReader, reconcile_upload_operation,
     )
     from core.f2_organize import (
-        plan_organization_from_database, summarize_organize_plan,
+        group_unknown_by_folder, load_classifications,
+        plan_organization_from_database, save_classifications,
+        summarize_organize_plan,
     )
     import requests
 
@@ -968,6 +972,16 @@ def _r1_main(argv: list[str]) -> int:
                                help="database SQLite v7 esistente")
     organize_plan.add_argument("--json", action="store_true", dest="as_json",
                                help="stampa il piano completo in formato JSON")
+    organize_review = commands.add_parser(
+        "organize-review",
+        help="F2: raggruppa le clip unknown per cartella e permette conferma batch; read-only senza --apply",
+    )
+    organize_review.add_argument("--database", type=Path, required=True,
+                                 help="database SQLite v7 esistente")
+    organize_review.add_argument("--depth", type=int, default=2,
+                                 help="profondità cartella di raggruppamento (default: 2)")
+    organize_review.add_argument("--apply", action="store_true",
+                                 help="chiede interattivamente il gioco per ogni gruppo e salva in f2_classifications")
     reconcile_correlate = commands.add_parser(
         "reconcile-correlate",
         help="correlazione metadata G2-A per i gruppi assenti; dry-run SQLite-only",
@@ -2046,6 +2060,40 @@ def _r1_main(argv: list[str]) -> int:
                     print(f"  - {name}: {count}")
             return 0
 
+        if args.command == "organize-review":
+            proposals = plan_organization_from_database(args.database)
+            existing = load_classifications(args.database)
+            pending = [p for p in proposals if p.needs_review and p.content_sha256 not in existing]
+            groups = group_unknown_by_folder(pending, depth=args.depth)
+            if not args.apply:
+                print(
+                    f"F2 organize-review (dry-run) — unknown da rivedere: {len(pending)} "
+                    f"in {len(groups)} gruppi (depth={args.depth}); già classificati manualmente: {len(existing)}."
+                )
+                for folder, items in groups:
+                    print(f"  - {folder}: {len(items)}")
+                if groups:
+                    print("Per assegnare il gioco una sola volta per gruppo: aggiungi --apply.")
+                return 0
+            if not sys.stdin.isatty():
+                print("Errore: --apply richiede un terminale interattivo (TTY).", file=sys.stderr)
+                return 2
+            saved_total = 0
+            for folder, items in groups:
+                print(f"\nGruppo: {folder} ({len(items)} clip)")
+                for sample in items[:3]:
+                    print(f"  esempio: {sample.relative_path}")
+                answer = input("Gioco per questo gruppo (Invio = salta, 'q' = esci): ").strip()
+                if answer.lower() == "q":
+                    break
+                if not answer:
+                    continue
+                entries = [(item.content_sha256, answer, "manual_group_review") for item in items]
+                saved_total += save_classifications(args.database, entries)
+                print(f"  ✓ Salvate {len(entries)} clip come '{answer}'")
+            print(f"\nTotale clip classificate e salvate in f2_classifications: {saved_total}.")
+            return 0
+
         if args.command == "reconcile-correlate":
             (
                 probe_local_mode, probe_local_start, probe_local_item_count,
@@ -2553,11 +2601,11 @@ def _r1_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) >= 2 and argv[0] == "r1" and argv[1] in {"config", "status", "duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "privacy-check", "upload-pilot", "upload-batch", "organize-plan", "reconcile-correlate", "reconcile-batch", "reconcile-session", "migrate-v7", "remote-probe", "remote-unique-probe", "remote-positive-control", "plan", "run", "--help", "-h"}:
+    if len(argv) >= 2 and argv[0] == "r1" and argv[1] in {"config", "status", "duplicates", "reconcile-status", "reconcile-progress", "reconcile-audit", "privacy-check", "upload-pilot", "upload-batch", "organize-plan", "organize-review", "reconcile-correlate", "reconcile-batch", "reconcile-session", "migrate-v7", "remote-probe", "remote-unique-probe", "remote-positive-control", "plan", "run", "--help", "-h"}:
         return _r1_main(argv[1:])
     parser = argparse.ArgumentParser(
         description="Clipper — Game Clip Organizer",
-        epilog="Inventario locale R1: clipper r1 {config,status,duplicates,reconcile-status,reconcile-progress,reconcile-audit,privacy-check,upload-pilot,upload-batch,organize-plan,reconcile-correlate,reconcile-batch,reconcile-session,migrate-v7,remote-probe,remote-unique-probe,remote-positive-control,plan,run} --help",
+        epilog="Inventario locale R1: clipper r1 {config,status,duplicates,reconcile-status,reconcile-progress,reconcile-audit,privacy-check,upload-pilot,upload-batch,organize-plan,organize-review,reconcile-correlate,reconcile-batch,reconcile-session,migrate-v7,remote-probe,remote-unique-probe,remote-positive-control,plan,run} --help",
     )
     parser.add_argument("files", nargs="*", type=Path, metavar="FILE",
                         help="File specifici da processare (solo nome, cercati nell'inbox)")

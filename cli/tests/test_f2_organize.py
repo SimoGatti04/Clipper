@@ -12,7 +12,10 @@ from pathlib import Path
 from cli import clipper
 from cli.core.f2_organize import (
     build_proposal,
+    group_unknown_by_folder,
+    load_classifications,
     plan_organization_from_database,
+    save_classifications,
     summarize_organize_plan,
 )
 
@@ -114,6 +117,28 @@ class F2OrganizeTests(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["summary"]["total_groups"], 2)
             self.assertEqual(len(payload["items"]), 2)
+
+    def test_group_unknown_by_folder_and_persist_classifications(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(Path(tmp))
+            proposals = [
+                build_proposal(content_sha256="1" * 64, volume_id="v", relative_path="archive/group-a/sub/c1.mp4"),
+                build_proposal(content_sha256="2" * 64, volume_id="v", relative_path="archive/group-a/c2.mp4"),
+                build_proposal(content_sha256="3" * 64, volume_id="v", relative_path="archive/group-b/c3.mp4"),
+            ]
+            groups = group_unknown_by_folder(proposals, depth=2)
+            self.assertEqual([(k, len(v)) for k, v in groups], [("archive/group-a", 2), ("archive/group-b", 1)])
+
+            saved = save_classifications(db, [("1" * 64, "Sample Game", "manual_group_review")])
+            self.assertEqual(saved, 1)
+            loaded = load_classifications(db)
+            self.assertEqual(loaded["1" * 64], ("Sample Game", "manual_group_review"))
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = clipper.main(["r1", "organize-review", "--database", str(db)])
+            self.assertEqual(code, 0)
+            self.assertIn("già classificati manualmente: 1", out.getvalue())
 
 
 if __name__ == "__main__":

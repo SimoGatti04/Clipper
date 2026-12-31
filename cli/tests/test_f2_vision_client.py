@@ -67,7 +67,7 @@ class OpenAICompatibleVisionTests(unittest.TestCase):
             }
             with patch.object(game_detector.requests, "post", return_value=fake_resp) as mock_post, \
                  patch.object(game_detector, "validate_game_igdb", return_value="Example Quest") as mock_igdb:
-                result = game_detector.detect_game(frames, config)
+                result = game_detector.detect_game(frames, config, path_hint="archive/season-2/clip.mp4")
 
             self.assertEqual(result, "Example Quest")
             self.assertEqual(mock_post.call_count, 1)
@@ -81,6 +81,8 @@ class OpenAICompatibleVisionTests(unittest.TestCase):
             content_items = called_payload["messages"][0]["content"]
             image_items = [item for item in content_items if item["type"] == "image_url"]
             self.assertEqual(len(image_items), 3)
+            prompt_text = content_items[0]["text"]
+            self.assertIn("archive/season-2/clip.mp4", prompt_text)
             mock_igdb.assert_called_once_with("Ex Quest", config)
 
     def test_unload_is_noop_for_openai_compatible(self):
