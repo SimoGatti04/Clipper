@@ -34,6 +34,14 @@ class OpenAICompatibleVisionTests(unittest.TestCase):
             game_detector._parse_vision_game_response("Plain Title"),
             ("Plain Title", "medium"),
         )
+        self.assertEqual(
+            game_detector._parse_vision_game_response('{\n  "game": "Example Quest",\n  "confidence": "high"'),
+            ("Example Quest", "low"),
+        )
+        self.assertEqual(
+            game_detector._parse_vision_game_response("{\n"),
+            (None, "low"),
+        )
 
     def test_detect_game_openai_compatible_sends_multiframe_and_canonicalizes_igdb(self):
         with tempfile.TemporaryDirectory() as tmp:

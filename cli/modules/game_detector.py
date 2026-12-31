@@ -255,22 +255,32 @@ def _to_base64(image_path: Path, max_side: int) -> str:
 
 
 _JSON_VISION_PROMPT = (
-    "Identify the video game shown in these gameplay frames. "
-    "Respond ONLY with a JSON object: {\"game\": \"<official game title or unknown>\", "
-    "\"confidence\": \"high\"|\"medium\"|\"low\"}."
+    "Identify the exact video game shown in these gameplay frames. "
+    "Prioritize readable UI text, scoreboards, HUD layout, logos, fonts, and watermark cues. "
+    "Do NOT guess from generic player faces or celebrations alone — if unsure, return \"unknown\". "
+    "Respond ONLY with a JSON object: "
+    "{\"game\": \"<official game title or unknown>\", \"confidence\": \"high\"|\"medium\"|\"low\", "
+    "\"evidence\": \"<brief visual cue>\"}"
 )
 
 
 def _parse_vision_game_response(text: str) -> tuple[str | None, str]:
-    """Parse JSON {game, confidence} from a VLM reply, with plain-text fallback."""
+    """Parse JSON {game, confidence} from a VLM reply, with safe fallback."""
     cleaned = (text or "").strip()
     if not cleaned:
         return None, "low"
     # Strip optional markdown code fences
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
-    try:
-        parsed = json.loads(cleaned)
+    candidates = [cleaned]
+    brace_match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if brace_match and brace_match.group(0) != cleaned:
+        candidates.append(brace_match.group(0))
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
         if isinstance(parsed, dict):
             raw_game = parsed.get("game")
             conf = str(parsed.get("confidence", "medium")).strip().lower()
@@ -281,10 +291,15 @@ def _parse_vision_game_response(text: str) -> tuple[str | None, str]:
                 if name and name.lower() not in ("unknown", "none", "n/a"):
                     return name, conf
             return None, "low"
-    except (ValueError, TypeError):
-        pass
+    # Extract "game": "..." if JSON was truncated before closing brace
+    truncated = re.search(r'"game"\s*:\s*"([^"]+)"', cleaned)
+    if truncated:
+        name = truncated.group(1).strip()
+        if name and name.lower() not in ("unknown", "none", "n/a"):
+            return name, "low"
+        return None, "low"
     first_line = cleaned.splitlines()[0].strip().strip('"').strip("'")
-    if first_line and first_line.lower() not in ("unknown", "none", "n/a"):
+    if first_line and not first_line.startswith(("{", "[")) and first_line.lower() not in ("unknown", "none", "n/a"):
         return first_line, "medium"
     return None, "low"
 
@@ -313,7 +328,7 @@ def _detect_game_openai_compatible(
         "model": model,
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.1,
-        "max_tokens": 64,
+        "max_tokens": 200,
     }
     if not enable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
@@ -344,14 +359,18 @@ def detect_game(frame_paths: list[Path], config: dict, keep_loaded: bool = True)
     if not frame_paths:
         return None
 
-    max_side = config.get("processing", {}).get("frame_resize", 672)
-    n = len(frame_paths)
-    indices = sorted(set([0, n // 2, n - 1]))
-    sample = [frame_paths[i] for i in indices]
-
     vision_cfg = config.get("vision") or {}
     provider = str(vision_cfg.get("provider", "")).strip().lower()
     use_openai = provider == "openai_compatible" or (not provider and bool(vision_cfg.get("base_url")))
+
+    default_resize = 1024 if use_openai else 672
+    max_side = config.get("processing", {}).get("frame_resize", default_resize)
+    n = len(frame_paths)
+    if n >= 4:
+        indices = sorted(set([n // 4, n // 2, (3 * n) // 4]))
+    else:
+        indices = sorted(set([0, n // 2, n - 1]))
+    sample = [frame_paths[i] for i in indices]
 
     candidate: str | None = None
     if use_openai:
